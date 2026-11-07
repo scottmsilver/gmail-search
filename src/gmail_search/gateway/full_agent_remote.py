@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import threading
+import time
 import uuid
 
 from . import full_agent_rpc as rpc
@@ -33,15 +34,42 @@ def allowed_prompts(prompt):
     return (prompt,prompt+'\n\n'+PARALLEL_HINT)
 
 
+_WORKSPACE_SCOPES=frozenset({
+    'https://www.googleapis.com/auth/drive.readonly',
+    'https://www.googleapis.com/auth/drive.metadata.readonly',
+    'https://www.googleapis.com/auth/gmail.readonly',
+    'https://www.googleapis.com/auth/documents.readonly',
+    'https://www.googleapis.com/auth/spreadsheets.readonly',
+    'https://www.googleapis.com/auth/presentations.readonly',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile','openid','email','profile'})
+
+
+def validate_workspace_credential(value):
+    """Validate the exact short-lived bearer descriptor; never accept refresh authority."""
+    if type(value) is not dict or set(value)!={'access_token','expires_at','scopes'}:raise ValueError()
+    token,expires,scopes=value['access_token'],value['expires_at'],value['scopes']
+    if (type(token) is not str or not 8<=len(token)<=8192
+            or any(not 33<=ord(char)<=126 for char in token)
+            or type(expires) not in (int,float) or not time.time()<expires<253402300800
+            or type(scopes) is not list or not 1<=len(scopes)<=len(_WORKSPACE_SCOPES)
+            or any(type(scope) is not str for scope in scopes)
+            or len(scopes)!=len(set(scopes)) or set(scopes)-_WORKSPACE_SCOPES
+            or 'https://www.googleapis.com/auth/drive.readonly' not in scopes):raise ValueError()
+
+
 def validate_bootstrap(packet,prompt,runtime='pi'):
     if runtime not in GUEST_PROFILES:raise AccessDenied()
     if type(packet) is not bytes or not 4<len(packet)<=rpc.MAX_INPUT or int.from_bytes(packet[:4],'big')!=len(packet)-4:raise AccessDenied()
     try:
         value=json.loads(packet[4:],object_pairs_hook=rpc.pairs)
-        if (type(value) is not dict or set(value)!={'version','profile','prompt','tool_config','inference_capability','events_capability'} or
-            type(value['version']) is not int or value['version']!=1 or value['profile']!=GUEST_PROFILES[runtime]
+        keys={'version','profile','prompt','tool_config','inference_capability','events_capability'}
+        if (type(value) is not dict or type(value.get('version')) is not int or value['version'] not in (1,2)
+            or set(value)!=(keys if value['version']==1 else keys|{'workspace_credential'})
+            or (value['version']==2 and runtime=='claude') or value['profile']!=GUEST_PROFILES[runtime]
             or value['prompt'] not in allowed_prompts(prompt)):raise ValueError()
         if type(prompt) is not str or not prompt.strip() or '\x00' in prompt or len(prompt.encode())>16384:raise ValueError()
+        if value['version']==2:validate_workspace_credential(value['workspace_credential'])
         cfg=value['tool_config']
         if type(cfg) is not dict or set(cfg)!={'version','tool_profile','capabilities'} or type(cfg['version']) is not int or cfg['version']!=3 or cfg['tool_profile']!='mail-raw-mcp-v3':raise ValueError()
         caps=cfg['capabilities']

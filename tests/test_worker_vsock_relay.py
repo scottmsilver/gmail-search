@@ -1,10 +1,10 @@
 """Synthetic worker relay reconstructs framing and never follows guest routing."""
 import importlib.util
 import http.server
-import json
 from pathlib import Path
 import socket
 import threading
+import time
 
 import pytest
 
@@ -67,12 +67,12 @@ def server(tmp_path):
         for t in threads: t.join(2)
 
 
-def request(server,path='/v1/messages?beta=true',extra=b'',body=b'{}',base=True,method='POST'):
+def request(server,path='/v1/messages?beta=true',extra=b'',body=b'{}',base=True,method='POST',host='evil.example'):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(3)
         sock.connect(str(server[0]))
         headers=b'x-api-key: synthetic\r\nContent-Length: '+str(len(body)).encode()+b'\r\nContent-Type: application/json\r\n' if base else b''
-        sock.sendall(method.encode()+b' '+path.encode()+b' HTTP/1.1\r\nHost: evil.example\r\n'+headers+extra+b'\r\n'+body)
+        sock.sendall(method.encode()+b' '+path.encode()+b' HTTP/1.1\r\nHost: '+host.encode()+b'\r\n'+headers+extra+b'\r\n'+body)
         chunks=[]
         while chunk:=sock.recv(65536): chunks.append(chunk)
         return b''.join(chunks)
@@ -97,15 +97,9 @@ def test_typed_thread_route_only_forwards_exact_path(server):
     assert not server[1]
 
 
-def test_document_read_forwards_exact_post_with_normalized_auth_and_body(server):
-    body = b'{"attachment_id":4609792,"offset":0,"limit":20000}'
-    result = request(server, '/v1/documents/read', extra=b'X-User-ID: bob\r\n', body=body)
-    assert result.startswith(b'HTTP/1.1 200') and result.endswith(b'{}')
-    path, headers, forwarded_body = server[1][0]
-    assert path == '/v1/documents/read' and forwarded_body == body
-    assert headers['Authorization'] == 'Bearer synthetic'
-    assert headers['Host'].startswith('127.0.0.1:')
-    assert 'x-api-key' not in headers and 'X-User-ID' not in headers
+def test_retired_document_command_route_is_closed(server):
+    assert request(server, '/v1/documents/read').startswith(b'HTTP/1.1 400')
+    assert not server[1]
 
 
 @pytest.mark.parametrize('path,method', [
@@ -119,62 +113,7 @@ def test_document_read_rejects_other_methods_and_path_variants(server, path, met
     assert not server[1]
 
 
-@pytest.mark.parametrize('reason,status', [
-    ('drive_permission_missing',403), ('source_access_denied',403), ('account_mismatch',403),
-    ('not_connected',403), ('not_found',404), ('not_linked_document',400),
-    ('unsupported_document',422), ('provider_error',502), ('response_too_large',502),
-    ('busy',503), ('not_configured',503),
-])
-def test_document_errors_preserve_only_fixed_reason_and_matching_status(server, reason, status):
-    server[3]['/v1/documents/read'] = {
-        'status': status,
-        'payload': json.dumps({'error':'private-provider-output', 'reason':reason, 'details':'private-details'}).encode(),
-    }
-    result = request(server, '/v1/documents/read')
-    headers, payload = result.split(b'\r\n\r\n', 1)
-    assert headers.startswith(f'HTTP/1.1 {status} '.encode())
-    assert json.loads(payload) == {'error':'Linked document is unavailable.', 'reason':reason}
-    assert b'Content-Type: application/json\r\n' in headers+b'\r\n'
-    assert b'Content-Length: '+str(len(payload)).encode()+b'\r\n' in headers+b'\r\n'
-    assert b'Cache-Control: no-store' in headers
-    assert b'private-' not in result and b'Set-Cookie:' not in headers and b'X-Provider-Detail:' not in headers
-
-
-@pytest.mark.parametrize('status,payload', [
-    (403,b'{"reason":"provider_error"}'), (500,b'{"reason":"provider_error"}'),
-    (403,b'{"reason":"unknown-private-reason"}'), (403,b'{"reason":null}'),
-    (403,b'{"reason":true}'), (403,b'{"reason":[]}'), (403,b'{}'),
-    (403,b'[{"reason":"source_access_denied"}]'), (403,b'not json'),
-    (403,b'{"reason":"source_access_denied","error":"\xff"}'),
-    (403,b'{"reason":"source_access_denied","error":"'+b'x'*4096+b'"}'),
-    (403,b'['*1100+b']'*1100),
-])
-def test_document_errors_reject_unknown_mismatched_malformed_and_oversized_responses(server, status, payload):
-    server[3]['/v1/documents/read'] = {'status':status, 'payload':payload}
-    result = request(server, '/v1/documents/read')
-    assert result.startswith(b'HTTP/1.1 400 Relay request rejected')
-    assert b'private-' not in result and b'Set-Cookie:' not in result
-
-
-@pytest.mark.parametrize('headers', [
-    [('Content-Type','text/plain'), ('Content-Length','33')],
-    [('Content-Type','application/json')],
-    [('Content-Type','application/json'), ('Content-Length','33'), ('Content-Length','33')],
-    [('Content-Type','application/json'), ('Content-Type','application/json'), ('Content-Length','33')],
-    [('Content-Type','application/json'), ('Content-Length','033')],
-    [('Content-Type','application/json'), ('Content-Length','4097')],
-    [('Content-Type','application/json'), ('Content-Length','33'), ('Content-Encoding','gzip')],
-    [('Content-Type','application/json'), ('Content-Length','33'), ('Transfer-Encoding','chunked')],
-    [('Content-Type','application/json'), ('Content-Length','100')],
-])
-def test_document_errors_reject_invalid_upstream_framing(server, headers):
-    server[3]['/v1/documents/read'] = {
-        'status':403, 'payload':b'{"reason":"source_access_denied"}', 'headers':headers,
-    }
-    assert request(server, '/v1/documents/read').startswith(b'HTTP/1.1 400 Relay request rejected')
-
-
-def test_other_routes_still_reject_known_document_error_responses(server):
+def test_routes_reject_unexpected_upstream_status(server):
     server[3]['/v1/thread'] = {'status':503, 'payload':b'{"reason":"busy"}'}
     assert request(server, '/v1/thread').startswith(b'HTTP/1.1 400 Relay request rejected')
 
@@ -397,3 +336,58 @@ def test_openrouter_chat_route_is_fixed_and_takes_no_parameters(server):
     for invalid in ('/v1/chat/completions?model=x', '/v1/chat/other', '/v1/completions'):
         assert request(server, invalid, headers, base=False).startswith(b'HTTP/1.1 400')
     assert not server[1]
+
+
+@pytest.mark.parametrize('early_tls',[False,True])
+@pytest.mark.parametrize('response_delay',[0,.5])
+def test_google_connect_is_opt_in_and_fixed_loopback_tunnel(tmp_path,early_tls,response_delay,monkeypatch):
+    if response_delay:
+        real_select=relay.select.select
+        monkeypatch.setattr(relay.select,'select',lambda r,w,x,timeout:real_select(r,w,x,timeout/20))
+    observed=[]
+    listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen(1);listener.settimeout(2)
+    def upstream():
+        with listener.accept()[0] as peer:
+            peer.settimeout(2);header=b''
+            while not header.endswith(b'\r\n\r\n'):header+=peer.recv(1)
+            observed.append(header)
+            peer.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+            try:data=peer.recv(1024)
+            except socket.timeout:return
+            observed.append(data)
+            if response_delay:time.sleep(response_delay)
+            peer.sendall(data)
+    target=threading.Thread(target=upstream);target.start()
+    path=tmp_path/'google.sock'
+    proxy=relay.Relay(path,18081,egress_port=listener.getsockname()[1])
+    thread=threading.Thread(target=proxy.serve_forever,kwargs={'poll_interval':.01});thread.start()
+    try:
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(2);peer.connect(str(path))
+            peer.sendall(b'CONNECT docs.googleapis.com:443 HTTP/1.1\r\nHost: docs.googleapis.com:443\r\n\r\n'+(b'opaque TLS\x00' if early_tls else b''))
+            header=b''
+            while not header.endswith(b'\r\n\r\n'):header+=peer.recv(1)
+            assert header==b'HTTP/1.1 200 Connection established\r\n\r\n'
+            if not early_tls:peer.sendall(b'opaque TLS\x00')
+            assert peer.recv(1024)==b'opaque TLS\x00'
+        assert observed==[b'CONNECT docs.googleapis.com:443 HTTP/1.1\r\nHost: docs.googleapis.com:443\r\n\r\n',b'opaque TLS\x00']
+    finally:
+        proxy.shutdown();proxy.server_close();thread.join(2);target.join(2);listener.close()
+
+
+@pytest.mark.parametrize('authority,extra',[
+    ('attacker.example:443',b''),('www.googleapis.com:80',b''),
+    ('www.googleapis.com.attacker.example:443',b''),('www.googleapis.com.:443',b''),
+    ('www.googleapis.com:443',b'Authorization: private\r\n'),
+    ('www.googleapis.com:443',b'Proxy-Authorization: private\r\n'),
+    ('www.googleapis.com:443',b'Content-Length: 0\r\n'),
+])
+def test_enabled_google_connect_rejects_authority_or_extra_headers(tmp_path,authority,extra):
+    path=tmp_path/'denied-connect.sock'
+    proxy=relay.Relay(path,18081,egress_port=18082)
+    thread=threading.Thread(target=proxy.serve_forever,kwargs={'poll_interval':.01});thread.start()
+    try:
+        result=request((path,),path=authority,extra=extra,base=False,method='CONNECT',body=b'',host=authority)
+        assert result.startswith(b'HTTP/1.1 400') and b'private' not in result
+    finally:
+        proxy.shutdown();proxy.server_close();thread.join(2)

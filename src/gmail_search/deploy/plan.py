@@ -27,6 +27,7 @@ IMAGE_INPUTS = (
     'deploy/public/worker/workflow-agents/', 'deploy/public/worker/warm-jiti-cache.sh',
     'deploy/public/worker/warm_jiti_cache.py', 'deploy/public/worker/pi-mcp-runtime-inputs.json',
     'deploy/public/worker/pi-1.5-runtime-inputs.json',
+    'deploy/public/worker/gws-runtime-input.json',
     'deploy/public/worker/prepare-full-agent-runtime.sh',
     'deploy/public/worker/verify_pi_mcp_runtime_inputs.py',
     'deploy/public/worker/stage_pi_npm_candidate.py',
@@ -41,6 +42,9 @@ NOT_SHIPPED = re.compile(r'^(docs/|tests/|scripts/|\.claude/|\.github/|\.githook
                          # must not permanently refuse every future deploy (#70).
                          r'|^deploy/public/migrate_[^/]+\.py$')
 SYNTHETIC_ONLY = {'deploy/public/worker/guest-pi-mail-mcp.ts'}
+# Operator-applied SSH templates: deployment never copies them into a release.
+REFERENCE_ONLY = {'deploy/public/worker/production/sshd-worker.conf',
+                  'deploy/public/worker/production/gmail-worker-gateway-tunnel.service'}
 # The controller runs from the main checkout's venv: a dependency change needs
 # `uv sync` there, which is the owner's step, not the deployer's.
 DEPENDENCIES = {'pyproject.toml', 'uv.lock', 'web/package.json', 'web/package-lock.json', 'web/bun.lock'}
@@ -83,7 +87,7 @@ def classify(paths, guest_files, *, owner_track: bool = False) -> Batch:
                 batch.kinds.add(IMAGE)
             if path.startswith('src/'):
                 batch.kinds.add(CONTROLLER)
-        elif path in SYNTHETIC_ONLY or NOT_SHIPPED.search(path):
+        elif path in SYNTHETIC_ONLY or path in REFERENCE_ONLY or NOT_SHIPPED.search(path):
             continue  # after the shipped paths: workflow agents are .md files
         elif path.startswith('src/'):
             batch.kinds.add(CONTROLLER)

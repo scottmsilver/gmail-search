@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Synthetic worker relay: one guest socket, fixed loopback upstream, closed paths.
+"""Worker relay: one guest socket, fixed loopback upstream, closed paths.
 
-No CONNECT, arbitrary upstream, cookies, forwarded identity headers or HTTP
+Optional CONNECT reaches only a fixed loopback Google TLS proxy. No arbitrary
+upstream, cookies, forwarded identity headers or HTTP
 pipelining. Input framing is parsed and reconstructed before forwarding. This
-is a synthetic qualification adapter, not a deployed authenticated worker link.
+runs behind the enrolled worker transport.
 Firecracker guest-initiated protocol: https://github.com/firecracker-microvm/firecracker/blob/main/docs/vsock.md
 """
 import argparse
@@ -26,41 +27,10 @@ import uuid
 MAX_BODY = 20 * 1024**2
 MAX_RESPONSE = 32 * 1024**2
 MAX_RAW_RESPONSE = 4 + 4096 + 10 * 1024**2
-MAX_DOCUMENT_ERROR = 4096
-DOCUMENT_ERROR_STATUSES = {
-    'drive_permission_missing': 403, 'source_access_denied': 403,
-    'account_mismatch': 403, 'not_connected': 403, 'not_found': 404,
-    'not_linked_document': 400, 'unsupported_document': 422,
-    'provider_error': 502, 'response_too_large': 502,
-    'busy': 503, 'not_configured': 503,
-}
-
-
-def _sanitized_document_error(response, deadline):
-    """Accept bounded gateway classifications; never publish provider details."""
-    lengths = response.headers.get_all('Content-Length') or []
-    if (response.status not in DOCUMENT_ERROR_STATUSES.values()
-            or response.headers.get_all('Content-Type') != ['application/json']
-            or len(lengths) != 1 or not re.fullmatch('[1-9][0-9]{0,3}', lengths[0])
-            or int(lengths[0]) > MAX_DOCUMENT_ERROR
-            or response.headers.get_all('Transfer-Encoding')
-            or response.headers.get_all('Content-Encoding')):
-        raise ValueError()
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise ValueError()
-    response.fp.raw._sock.settimeout(min(60, remaining))
-    body = response.read(int(lengths[0]))
-    if len(body) != int(lengths[0]):
-        raise ValueError()
-    try:
-        value = json.loads(body.decode('utf-8'))
-    except RecursionError:
-        raise ValueError() from None
-    reason = value.get('reason') if type(value) is dict else None
-    if type(reason) is not str or DOCUMENT_ERROR_STATUSES.get(reason) != response.status:
-        raise ValueError()
-    return json.dumps({'error': 'Linked document is unavailable.', 'reason': reason}).encode()
+MAX_TUNNEL_BYTES = 12 * 1024**2
+HEADER_SECONDS = 5
+TUNNEL_IDLE_SECONDS = 30
+GOOGLE_AUTHORITY = re.compile(r'((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+googleapis\.com):443\Z', re.ASCII)
 
 
 class HeaderReader:
@@ -87,7 +57,13 @@ class Relay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 8
 
-    def __init__(self, path, upstream_port, *, artifact_root=None):
+    def __init__(self, path, upstream_port, *, artifact_root=None, egress_port=None):
+        if egress_port is not None and (type(egress_port) is not int or not 1 <= egress_port <= 65535):
+            raise ValueError('Invalid Google egress port')
+        self.egress_port = egress_port
+        self.tunnels = set()
+        self.tunnel_lock = threading.Lock()
+        self.tunnels_closed = False
         self.upstream_port = upstream_port
         self.artifact_root = artifact_root
         self.slots = threading.BoundedSemaphore(4)
@@ -113,6 +89,27 @@ class Relay(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def handle_error(self, request, client_address):
         pass  # Never log guest bytes, capabilities, or upstream diagnostics.
+
+    def own_tunnel(self, peer):
+        with self.tunnel_lock:
+            if self.tunnels_closed:
+                peer.close()
+                raise OSError()
+            self.tunnels.add(peer)
+
+    def release_tunnel(self, peer):
+        with self.tunnel_lock:
+            self.tunnels.discard(peer)
+            peer.close()
+
+    def server_close(self):
+        with self.tunnel_lock:
+            self.tunnels_closed = True
+            for peer in self.tunnels:
+                try:peer.shutdown(socket.SHUT_RDWR)
+                except OSError:pass
+                peer.close()
+        super().server_close()
 
 
 def _watch_guest(request, upstream_socket, stop):
@@ -166,7 +163,71 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_CONNECT(self):
-        self.send_error(405, 'Unsupported relay operation')
+        if self.server.egress_port is None:
+            self.send_error(405, 'Unsupported relay operation')
+            return
+        self.close_connection = True
+        upstream = None
+        started = False
+        try:
+            if (len(self.path) > 259 or not GOOGLE_AUTHORITY.fullmatch(self.path.lower())
+                    or self.request_version != 'HTTP/1.1' or len(self.headers) != 1
+                    or self.headers.get_all('Host') != [self.path]):
+                raise ValueError()
+            # No worker DNS or Internet access: this is the fixed SSH forward.
+            upstream = socket.create_connection(('127.0.0.1', self.server.egress_port), timeout=2)
+            self.server.own_tunnel(upstream)
+            upstream.settimeout(HEADER_SECONDS)
+            upstream.sendall(('CONNECT '+self.path+' HTTP/1.1\r\nHost: '+self.path+'\r\n\r\n').encode('ascii'))
+            head = bytearray()
+            end = time.monotonic()+HEADER_SECONDS
+            while not head.endswith(b'\r\n\r\n'):
+                remaining = end-time.monotonic()
+                if len(head) >= 4096 or remaining <= 0:
+                    raise ValueError()
+                upstream.settimeout(min(HEADER_SECONDS,remaining))
+                chunk = upstream.recv(1)
+                if not chunk:raise ValueError()
+                head.extend(chunk)
+            if bytes(head) != b'HTTP/1.1 200 Connection established\r\n\r\n':
+                raise OSError()
+            upstream.settimeout(TUNNEL_IDLE_SECONDS)
+            self.wfile.write(bytes(head))
+            started = True
+            # HTTP parsing may already have buffered optimistic TLS bytes. Peek
+            # without blocking, then drain exactly those bytes before raw pumping.
+            self.request.setblocking(False)
+            try:
+                buffered = self.rfile.peek(1)
+            except BlockingIOError:
+                buffered = b''
+            finally:
+                self.request.settimeout(TUNNEL_IDLE_SECONDS)
+            if len(buffered) > MAX_TUNNEL_BYTES:return
+            if buffered:
+                upstream.sendall(self.rfile.read(len(buffered)))
+            peers = {self.request:upstream, upstream:self.request}
+            sizes = {self.request:len(buffered), upstream:0}
+            end = time.monotonic()+90
+            while not self.server.tunnels_closed:
+                remaining = end-time.monotonic()
+                if remaining <= 0:return
+                readable,_,_ = select.select(list(peers),[],[],min(TUNNEL_IDLE_SECONDS,remaining))
+                if not readable:return
+                for source in readable:
+                    chunk = source.recv(65536)
+                    if not chunk:return
+                    sizes[source] += len(chunk)
+                    if sizes[source] > MAX_TUNNEL_BYTES:return
+                    remaining = end-time.monotonic()
+                    if remaining <= 0:return
+                    peers[source].settimeout(min(TUNNEL_IDLE_SECONDS,remaining))
+                    peers[source].sendall(chunk)
+        except (ValueError, OSError, TimeoutError):
+            if not started:
+                self.wfile.write(b'HTTP/1.1 400 Proxy request unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        finally:
+            if upstream is not None:self.server.release_tunnel(upstream)
 
     def do_GET(self):
         self._relay()
@@ -186,8 +247,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.command=='POST' and self.path=='/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse':
             return self.path
         if self.command=='POST' and self.path=='/v1/chat/completions':  # OpenRouter-served Pi models
-            return self.path
-        if self.command=='POST' and self.path=='/v1/documents/read':
             return self.path
         if self.command=='POST' and parsed.path in ('/v1/sql', '/v1/thread', '/v1/search', '/v1/find-facts', '/v1/judge', '/v1/query-emails', '/v1/attachment/parse', '/v1/attachment/meta', '/v1/attachment/text', '/v1/attachment/list', '/v1/attachment/raw', '/v1/events') and not query:
             return parsed.path
@@ -265,18 +324,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             response=upstream.getresponse()
             expected_status=201 if route.startswith('/v1/artifacts?') else 200
             if response.status!=expected_status:
-                if route != '/v1/documents/read':
-                    raise ValueError()
-                payload = _sanitized_document_error(response, response_deadline)
-                self.send_response(response.status)
-                self.send_header('Content-Type', 'application/json')
-                self.send_header('Content-Length', str(len(payload)))
-                self.send_header('Connection', 'close')
-                self.send_header('Cache-Control', 'no-store')
-                self.end_headers()
-                started = True
-                self.wfile.write(payload)
-                return
+                raise ValueError()
             response_length = None
             if raw_response:
                 raw_types = response.headers.get_all('Content-Type') or []

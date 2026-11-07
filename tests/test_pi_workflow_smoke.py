@@ -68,7 +68,7 @@ def test_synthetic_mcp_accepts_chunked_authenticated_adapter_requests():
 
 def test_fake_mcp_preserves_real_guest_tool_declarations_for_qualification():
     fake = smoke.FakeServices()
-    fake.tool_definitions = [{'name': 'read_linked_document_batch', 'description': 'fixture',
+    fake.tool_definitions = [{'name': 'get_attachment_batch', 'description': 'fixture',
         'inputSchema': {'type': 'object', 'properties': {'items': {'type': 'array'}}}}]
     server = smoke.ThreadingHTTPServer(('127.0.0.1', 0), fake.handler())
     thread = threading.Thread(target=server.serve_forever, daemon=True)

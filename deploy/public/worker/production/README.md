@@ -26,7 +26,7 @@ configured production worker SSH alias. This is not a comprehensive infrastructu
 inventory. Its `microvm` staging directory has the base Firecracker, jailer,
 kernel and rootfs assets; it does **not** contain `agent-full.squashfs`. The
 built candidate image (Pi and Claude Code runners, dispatched by `guest_agent.py`) is SHA-256
-`d885fd70564b1a161ccb673068f3a55fe418d24817437c2be6dfc2c77a1dbe1f`.
+`e14c52a9d2c21bd372ae6e5ee4d368edeac1f92f73fb96518e1f4755860841a4`.
 PI 1.5.0 has passed local synthetic RPC/MCP/subagent/image checks; jailed VM
 qualification remains required before rollout. This source pin does not change
 the active deployed image.
@@ -76,14 +76,15 @@ homes, or shared filesystems.
    `sshd -T -C user=ACCOUNT,host=HOST,addr=CONTROLLER_IP` for **both** accounts.
    Existing global sshd configuration can affect the result: verify forced RPC
    command/no forwarding; tunnel remote-only TCP forwarding with only
-   `127.0.0.1:18081`, no local forwarding, no session/PTY/SFTP/agent forwarding.
+   `127.0.0.1:18081` and `127.0.0.1:18082`, no local forwarding, no session/PTY/SFTP/agent forwarding.
    Then reload SSH through the reviewed deployment procedure.
 
 ## Fixed gateway tunnel and RPC
 
 The trusted API listens on **127.0.0.1:8092**. The separate controller user unit
-`gmail-worker-gateway-tunnel.service` creates only the reverse listener
-**worker 127.0.0.1:18081 → controller 127.0.0.1:8092**. Replace `worker-host`
+`gmail-worker-gateway-tunnel.service` creates the reverse listeners
+**worker 127.0.0.1:18081 → controller 127.0.0.1:8092** and
+**worker 127.0.0.1:18082 → controller 127.0.0.1:8093** (Google HTTPS CONNECT). Replace `worker-host`
 (and port if needed) with the enrolled VM's actual address. Install the distinct
 private key as `~/.config/gmail-search/worker-tunnel-key` mode 0600, and the
 verified host-key file as `worker-known-hosts`. Do not use the RPC key here.

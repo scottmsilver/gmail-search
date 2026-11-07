@@ -30,12 +30,8 @@ MAX_BATCH_ITEMS = 20
 TOOL_TIMEOUT_SECONDS = 10
 BATCH_TIMEOUT_SECONDS = 30
 _READ_ONLY_TOOLS = frozenset({'describe_schema', 'sql_query_batch', 'get_thread_batch',
-    'search_emails_batch', 'find_facts', 'query_emails_batch', 'get_attachment_batch', 'read_linked_document_batch'})
+    'search_emails_batch', 'find_facts', 'query_emails_batch', 'get_attachment_batch'})
 MAX_EXACT_INTEGER = 9007199254740991
-MAX_LINKED_DOCUMENT_OFFSET = 200000
-_DOCUMENT_REASONS = frozenset(('not_configured','drive_permission_missing','account_mismatch',
-    'not_connected','not_found','unsupported_document','not_linked_document',
-    'provider_error','source_access_denied','response_too_large','busy'))
 MAX_ARGUMENT_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024**2
 MAX_BATCH_RESPONSE_BYTES = 8 * 1024**2
@@ -96,15 +92,6 @@ def _filename(value):
             or value in ('.', '..') or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in value)):
         raise ToolError('Invalid artifact filename.')
     return value
-
-
-def _linked_document_options(item):
-    if type(item) is not dict or set(item)-{'attachment_id','offset','limit'} or 'attachment_id' not in item:
-        raise ToolError('Invalid linked document options.')
-    for name, low, high in (('attachment_id',1,MAX_EXACT_INTEGER),('offset',0,MAX_LINKED_DOCUMENT_OFFSET),('limit',1,100000)):
-        if name in item and (type(item[name]) is not int or not low<=item[name]<=high):
-            raise ToolError('Invalid linked document options.')
-    return dict(item)
 
 
 def _search_options(item):
@@ -254,18 +241,15 @@ def _attachment_options(item, *, allow_raw=False, exact_ids=False):
 MAX_REJECTION_REASON_BYTES = 600
 
 
-async def _rejection_reason(reader, status_code, headers, *, document=False):
+async def _rejection_reason(reader, status_code, headers):
     """The gateway's `detail` for a 400, or None."""
     length = headers.get(b'content-length')
-    if ((not document and status_code != b'400') or length is None or not re.fullmatch(rb'[0-9]{1,4}', length)
+    if (status_code != b'400' or length is None or not re.fullmatch(rb'[0-9]{1,4}', length)
             or int(length) > MAX_REJECTION_REASON_BYTES
             or headers.get(b'content-type', b'').split(b';', 1)[0].lower() != b'application/json'):
         return None
     try:
         value = json.loads(await reader.readexactly(int(length)))
-        if document:
-            reason=value.get('reason')
-            return reason if type(reason) is str and reason in _DOCUMENT_REASONS else None
         detail = value.get('detail')
     except (ValueError, AttributeError, asyncio.IncompleteReadError):
         return None
@@ -357,10 +341,6 @@ class GuestMailTools:
                 if set(args) != {'searches'}:
                     raise ToolError('Invalid search batch arguments.')
                 items, key = args['searches'], 'input'
-            elif name == 'read_linked_document_batch':
-                if set(args) != {'items'}:
-                    raise ToolError('Invalid linked document batch arguments.')
-                items, key = args['items'], 'input'
             elif name == 'get_attachment_batch':
                 if set(args) != {'items'}:
                     raise ToolError('Invalid attachment batch arguments.')
@@ -569,9 +549,6 @@ class GuestMailTools:
         if name == 'query_emails_batch':
             body = json.dumps(_metadata_options(item), ensure_ascii=False).encode('utf-8')
             return await self._request('POST', '/v1/query-emails', 'retrieval', body, budget)
-        if name == 'read_linked_document_batch':
-            body=json.dumps(_linked_document_options(item),ensure_ascii=False).encode('utf-8')
-            return await self._request('POST','/v1/documents/read','retrieval',body,budget)
         if name == 'find_facts':
             body = json.dumps(_facts_options(item), ensure_ascii=False).encode('utf-8')
             return await self._request('POST', '/v1/find-facts', 'retrieval', body, budget)
@@ -666,10 +643,9 @@ class GuestMailTools:
             if length is not None and (not re.fullmatch(rb'[0-9]{1,9}', length) or int(length) > MAX_RESPONSE_BYTES):
                 raise ToolError('Invalid or oversized gateway response length.')
             if int(first[1]) != status:
-                document=path=='/v1/documents/read'
-                reason = await _rejection_reason(reader, first[1], headers, document=document)
+                reason = await _rejection_reason(reader, first[1], headers)
                 raise GatewayError('Gateway rejected the operation' + (f': {reason}' if reason else '.')
-                                   + ' No retry was attempted.', int(first[1]),reason=reason if document else None)
+                                   + ' No retry was attempted.', int(first[1]))
             if headers.get(b'content-type', b'').split(b';', 1)[0].lower() != b'application/json':
                 raise ToolError('Gateway response is not JSON.')
             chunks, size = [], 0

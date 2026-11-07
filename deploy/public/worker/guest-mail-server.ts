@@ -1,7 +1,7 @@
 // The guest's one MCP server, shared by the mail extensions (which run it) and
 // the workflow extension (which describes it to pi-subagents for children).
 export const MAIL_TOOLS = ['describe_schema', 'sql_query_batch', 'get_thread_batch', 'publish_artifact_batch',
-  'search_emails_batch', 'find_facts', 'query_emails_batch', 'get_attachment_batch', 'judge', 'read_linked_document_batch'];
+  'search_emails_batch', 'find_facts', 'query_emails_batch', 'get_attachment_batch', 'judge'];
 
 export const MAIL_SERVER = {
   command: '/usr/bin/env',

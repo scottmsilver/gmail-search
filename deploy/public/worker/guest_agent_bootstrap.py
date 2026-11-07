@@ -20,12 +20,39 @@ MAX_PROMPT=16384
 _TOKEN=re.compile(r'[a-f0-9]{64}\Z',re.ASCII)
 
 
+_WORKSPACE_SCOPES=frozenset({
+    'https://www.googleapis.com/auth/drive.readonly',
+    'https://www.googleapis.com/auth/drive.metadata.readonly',
+    'https://www.googleapis.com/auth/gmail.readonly',
+    'https://www.googleapis.com/auth/documents.readonly',
+    'https://www.googleapis.com/auth/spreadsheets.readonly',
+    'https://www.googleapis.com/auth/presentations.readonly',
+    'https://www.googleapis.com/auth/userinfo.email',
+    'https://www.googleapis.com/auth/userinfo.profile','openid','email','profile'})
+
+
+def validate_workspace_credential(value):
+    """Validate the exact short-lived bearer descriptor; never accept refresh authority."""
+    if type(value) is not dict or set(value)!={'access_token','expires_at','scopes'}:raise ValueError()
+    token,expires,scopes=value['access_token'],value['expires_at'],value['scopes']
+    if (type(token) is not str or not 8<=len(token)<=8192
+            or any(not 33<=ord(char)<=126 for char in token)
+            or type(expires) not in (int,float) or not time.time()<expires<253402300800
+            or type(scopes) is not list or not 1<=len(scopes)<=len(_WORKSPACE_SCOPES)
+            or any(type(scope) is not str for scope in scopes)
+            or len(scopes)!=len(set(scopes)) or set(scopes)-_WORKSPACE_SCOPES
+            or 'https://www.googleapis.com/auth/drive.readonly' not in scopes):raise ValueError()
+
+
 def validate_config(value):
     try:
-        if (type(value) is not dict or set(value)!={'version','profile','prompt','tool_config',
-                'inference_capability','events_capability'} or type(value['version']) is not int
-                or value['version']!=1 or value['profile'] not in PROFILES):
+        keys={'version','profile','prompt','tool_config','inference_capability','events_capability'}
+        if (type(value) is not dict or type(value.get('version')) is not int
+                or value['version'] not in (1,2) or value.get('profile') not in PROFILES
+                or set(value)!=(keys if value['version']==1 else keys|{'workspace_credential'})
+                or (value['version']==2 and value['profile']==CLAUDE_PROFILE)):
             raise ValueError()
+        if value['version']==2:validate_workspace_credential(value['workspace_credential'])
         prompt=value['prompt']
         if (type(prompt) is not str or not prompt.strip() or '\x00' in prompt
                 or not 0<len(prompt.encode('utf-8'))<=MAX_PROMPT):

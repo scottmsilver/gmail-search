@@ -229,7 +229,7 @@ class RuntimeSession:
         class OwnedRelay(Relay):
             daemon_threads=False
             def __init__(self,*args):
-                self.active=set();self.active_lock=threading.Lock();super().__init__(*args)
+                self.active=set();self.active_lock=threading.Lock();super().__init__(*args,egress_port=18082)
             def process_request(self,request,address):
                 import socketserver
                 if not self.slots.acquire(blocking=False):

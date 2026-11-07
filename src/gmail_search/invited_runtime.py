@@ -34,7 +34,8 @@ from .gateway.facts_service import FactsOwnerContext, RunFactsService
 from .gateway.full_agent_remote import FULL_LIMITS, GUEST_PROFILES, SSHFullAgentBackend, SSHTransport, validate_bootstrap
 from .gateway.http import create_gateway_app
 from .gateway.maintenance import GateReader, ReleaseIdentity
-from .gateway.linked_document_runtime import linked_document_service
+from .gateway.google_read_credentials import GoogleReadCredentials, GoogleReadUnavailable
+from .gateway.google_egress import GoogleHTTPSProxy
 from .gateway.metadata_service import RunMetadataService
 from .gateway.partition_profiles import TEXT_OWNER_PARTITIONS_V1 as TEXT
 from .pi_version import PI_CLIENT_PROFILE
@@ -294,7 +295,40 @@ def with_planning_hint(prompt,hint):
     return combined if len(combined.encode('utf-8'))<=MAX_PROMPT_BYTES else prompt
 
 
-def envelope_factory(capabilities,provider,rates,*,gemini=None,openrouter=None,router=None):
+def google_credentials_from_env():
+    """Enable native Google access only with explicit host configuration."""
+    enabled=os.environ.get('GMS_NATIVE_GWS','0')
+    if enabled not in ('0','1'):
+        raise ValueError('Invalid GMS_NATIVE_GWS')
+    if enabled=='0':
+        return None
+    return GoogleReadCredentials(os.environ.get('SILVER_OAUTH_BROKER_URL',''),
+        bearer=os.environ.get('SILVER_OAUTH_BEARER',''))
+
+
+def _workspace_credential(capabilities,token,lease,issuer,owners):
+    def active():
+        current=capabilities.authorize(token,audience='retrieval',operation='thread.get')
+        if (current.owner_id,current.run_id)!=(lease.owner_id,lease.run_id):
+            raise AccessDenied()
+        return True
+    email=owners.get(lease.owner_id)
+    if not email:
+        raise AccessDenied()
+    try:
+        credential=issuer.issue(email,deadline=time.monotonic()+9,check_active=active)
+    except (GoogleReadUnavailable,TimeoutError) as error:
+        active()
+        reason=error.reason if isinstance(error,GoogleReadUnavailable) else 'deadline'
+        logger.warning('Native Google credential unavailable: %s',reason)
+        return None
+    active()
+    return {'access_token':credential.access_token,'expires_at':credential.expires_at,
+        'scopes':list(credential.scopes)}
+
+
+def envelope_factory(capabilities,provider,rates,*,gemini=None,openrouter=None,router=None,
+        google_credentials=None,google_owners=None):
     binders=_profile_binders(provider,gemini,rates,openrouter,router)
     def envelope(lease,prompt,runtime='pi'):
         # Refuse before launch, not on the guest's first inference call.
@@ -306,7 +340,7 @@ def envelope_factory(capabilities,provider,rates,*,gemini=None,openrouter=None,r
             ttl=FULL_LIMITS.wall_seconds).secret
             for audience,operations in (
                 ('sql',{'schema','query'}),
-                ('retrieval',{'thread.get','search','facts.find','query.emails','judge','document.read'}),
+                ('retrieval',{'thread.get','search','facts.find','query.emails','judge'}),
                 ('attachment',{'meta','text','raw'}),
                 ('artifact',{'artifact.commit','artifact.read'}),
                 ('inference',{'generate'}),('events',{'append'}))}
@@ -314,6 +348,11 @@ def envelope_factory(capabilities,provider,rates,*,gemini=None,openrouter=None,r
             'tool_config':{'version':3,'tool_profile':'mail-raw-mcp-v3',
                 'capabilities':{key:tokens[key] for key in ('sql','retrieval','artifact','attachment')}},
             'inference_capability':tokens['inference'],'events_capability':tokens['events']}
+        if runtime!='claude' and google_credentials is not None:
+            credential=_workspace_credential(capabilities,tokens['retrieval'],lease,
+                google_credentials,google_owners or {})
+            if credential is not None:
+                value.update(version=2,workspace_credential=credential)
         raw=json.dumps(value,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
         packet=len(raw).to_bytes(4,'big')+raw
         validate_bootstrap(packet,prompt,runtime)
@@ -373,6 +412,10 @@ async def open_runtime(config):
     async with AsyncExitStack() as stack:
         stack.enter_context(runtime_lock(config.state_dir))
         gate.require_ready()
+        google_credentials=google_credentials_from_env()
+        if google_credentials is not None:
+            google_proxy=GoogleHTTPSProxy(port=8093).start()
+            stack.push_async_callback(_close_sync,google_proxy)
         # Identity creation belongs to the offline provisioning step.
         identity_path=config.state_dir/'identities.sqlite'
         info=identity_path.lstat()
@@ -455,8 +498,6 @@ async def open_runtime(config):
             facts=RunFactsService(caps,search_reader,embedder,
                 owners={o.id:FactsOwnerContext(o.id,o.email) for o in config.owners}),
             metadata=RunMetadataService(caps,gateway),
-            linked_documents=linked_document_service(caps,attachment_reader,
-                {o.id:o.email for o in config.owners},stack),
             attachment_reads=RunAttachmentReadService(caps,attachment_reader),
             raw_attachments=RunRawAttachmentService(caps,source,
                 admission=DataAdmission(global_concurrency=2,owner_concurrency=1)),
@@ -468,7 +509,8 @@ async def open_runtime(config):
         transport=SSHTransport(host=config.worker.host,port=config.worker.port,
             private_key=config.worker.private_key,known_hosts=config.worker.known_hosts)
         envelope_for=envelope_factory(caps,provider,config.provider,gemini=gemini,openrouter=openrouter,
-            router=effort_router_for(jev))
+            router=effort_router_for(jev),google_credentials=google_credentials,
+            google_owners={o.id:o.email for o in config.owners})
         backend=ProductionBackend(registry,transport=transport,envelope_for=envelope_for)
         stack.push_async_callback(_close_sync,backend)
         workers=WorkerController(registry,backend,limits=FULL_LIMITS,max_workers=MAX_CONCURRENT_RUNS,

@@ -57,7 +57,7 @@ def test_profile_keeps_full_image_and_qualified_isolation():
     import firecracker_backend as backend
     assert p.ProductionFullAgentBackend.profile == 'agent_full'
     assert p.ProductionFullAgentBackend.supervisor_module == Path('/opt/gmail-worker/production_worker_profile.py')
-    assert backend.AGENT_FULL_PIN == 'd885fd70564b1a161ccb673068f3a55fe418d24817437c2be6dfc2c77a1dbe1f'
+    assert backend.AGENT_FULL_PIN == 'e14c52a9d2c21bd372ae6e5ee4d368edeac1f92f73fb96518e1f4755860841a4'
     config = backend.fixed_config(dict(memory_mib=1024,vcpus=1),profile='agent_full')
     assert 'network-interfaces' not in config
     assert all(d['is_read_only'] for d in config['drives'])
@@ -94,7 +94,7 @@ def test_production_supervisor_discards_guest_console_content(monkeypatch):
 @pytest.mark.parametrize('account,expected', [
     ('gmail-full-agent-rpc', {'disableforwarding': 'yes', 'maxsessions': '1'}),
     ('gmail-gateway-tunnel', {'allowtcpforwarding': 'remote', 'maxsessions': '0',
-                            'permitlisten': '127.0.0.1:18081', 'permitopen': 'none'}),
+                            'permitlisten': '127.0.0.1:18081 127.0.0.1:18082', 'permitopen': 'none'}),
 ])
 def test_production_ssh_policy_parses_with_real_sshd(account, expected, tmp_path):
     import shutil

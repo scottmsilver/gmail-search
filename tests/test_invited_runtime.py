@@ -40,8 +40,9 @@ def test_envelope_has_full_tool_profile_and_only_run_scoped_authority(tmp_path,r
         rows=db.execute('SELECT run_id,audience FROM capabilities').fetchall()
         assert {row['audience'] for row in rows}=={'sql','retrieval','artifact','attachment','inference','events'}
         assert {row['run_id'] for row in rows}=={s.lease.run_id}
-    assert Capabilities(s.registry).authorize(value['tool_config']['capabilities']['retrieval'],
-        audience='retrieval',operation='document.read').owner_id=='alice'
+    with pytest.raises(AccessDenied):
+        Capabilities(s.registry).authorize(value['tool_config']['capabilities']['retrieval'],
+            audience='retrieval',operation='document.read')
 
 
 def test_a_packet_is_refused_under_another_runtime(tmp_path):
@@ -493,3 +494,94 @@ def test_each_runtime_binds_its_own_profile_when_all_are_configured(tmp_path):
         envelope(s.lease,'Find my receipts',runtime)
         (service_name,profile),=bound.items()
         assert type(profile) is expected, f'{runtime} bound {type(profile).__name__} via {service_name}'
+
+
+def test_native_google_envelope_uses_verified_owner_and_rechecks_run(tmp_path):
+    import time
+    from gmail_search.invited_runtime import envelope_factory
+    from gmail_search.gateway.google_read_credentials import GoogleReadToken
+    s=_envelope(tmp_path)
+    observed=[]
+    def issue(email,*,deadline,check_active):
+        assert check_active() is True
+        assert time.monotonic()<deadline<=time.monotonic()+10
+        observed.append(email)
+        return GoogleReadToken('test-readonly-token',time.time()+300,
+            ('https://www.googleapis.com/auth/drive.readonly',))
+    envelope=envelope_factory(Capabilities(s.registry),
+        SimpleNamespace(bind_profile=lambda *args:None),
+        SimpleNamespace(input_units_per_token=2,output_units_per_token=3),
+        google_credentials=SimpleNamespace(issue=issue),google_owners={'alice':'alice@example.test'})
+    packet=envelope(s.lease,'Read a Doc','pi')
+    value=json.loads(packet[4:])
+    assert value['version']==2
+    assert value['workspace_credential']['access_token']=='test-readonly-token'
+    assert observed==['alice@example.test']
+    assert json.loads(envelope(s.lease,'Read mail','claude')[4:])['version']==1
+    assert observed==['alice@example.test']
+
+
+def test_native_google_unavailable_keeps_mail_available(tmp_path):
+    from gmail_search.invited_runtime import envelope_factory
+    from gmail_search.gateway.google_read_credentials import GoogleReadUnavailable
+    s=_envelope(tmp_path)
+    def unavailable(*args,**kwargs):
+        raise GoogleReadUnavailable('not_connected')
+    envelope=envelope_factory(Capabilities(s.registry),
+        SimpleNamespace(bind_profile=lambda *args:None),
+        SimpleNamespace(input_units_per_token=2,output_units_per_token=3),
+        google_credentials=SimpleNamespace(issue=unavailable),google_owners={'alice':'alice@example.test'})
+    assert json.loads(envelope(s.lease,'Read mail','pi')[4:])['version']==1
+
+
+def test_native_google_configuration_requires_explicit_enable(monkeypatch):
+    from gmail_search.invited_runtime import google_credentials_from_env
+    monkeypatch.delenv('GMS_NATIVE_GWS',raising=False)
+    assert google_credentials_from_env() is None
+    monkeypatch.setenv('GMS_NATIVE_GWS','1')
+    monkeypatch.delenv('SILVER_OAUTH_BROKER_URL',raising=False)
+    monkeypatch.delenv('SILVER_OAUTH_BEARER',raising=False)
+    with pytest.raises(ValueError):
+        google_credentials_from_env()
+    monkeypatch.setenv('SILVER_OAUTH_BROKER_URL','https://oauth.example.test')
+    monkeypatch.setenv('SILVER_OAUTH_BEARER','broker-secret')
+    assert google_credentials_from_env() is not None
+
+
+def test_native_google_cannot_publish_after_run_authority_is_revoked(tmp_path):
+    import time
+    from gmail_search.invited_runtime import envelope_factory
+    from gmail_search.gateway.google_read_credentials import GoogleReadToken
+    s=_envelope(tmp_path)
+    def issue(*args,**kwargs):
+        with s.registry._transaction() as db:
+            db.execute('UPDATE capabilities SET revoked=1 WHERE run_id=?',(s.lease.run_id,))
+        return GoogleReadToken('test-readonly-token',time.time()+300,
+            ('https://www.googleapis.com/auth/drive.readonly',))
+    envelope=envelope_factory(Capabilities(s.registry),
+        SimpleNamespace(bind_profile=lambda *args:None),
+        SimpleNamespace(input_units_per_token=2,output_units_per_token=3),
+        google_credentials=SimpleNamespace(issue=issue),google_owners={'alice':'alice@example.test'})
+    with pytest.raises(AccessDenied):
+        envelope(s.lease,'Read a Doc','pi')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('fail',[False,True])
+async def test_native_google_proxy_is_owned_by_runtime(assembled,monkeypatch,fail):
+    from gmail_search import invited_runtime as module
+    calls=[]
+    class Proxy:
+        def __init__(self,*,port):assert port==8093
+        def start(self):calls.append('start');return self
+        def close(self):calls.append('close')
+    monkeypatch.setattr(module,'google_credentials_from_env',lambda:object())
+    monkeypatch.setattr(module,'GoogleHTTPSProxy',Proxy)
+    if fail:
+        def broken(**kwargs):raise RuntimeError('composition failure')
+        monkeypatch.setattr(module,'create_invited_app',broken)
+        with pytest.raises(RuntimeError):
+            async with module.open_runtime(assembled.config):pytest.fail('must fail')
+    else:
+        async with module.open_runtime(assembled.config):assert calls==['start']
+    assert calls==['start','close']

@@ -102,3 +102,14 @@ def test_guest_list_is_read_from_the_root_builder():
     assert 'guest_agent_pi.py' in files and 'guest-agent-workflow.ts' in files
     assert all((repo / 'deploy/public/worker' / name).exists() for name in files)
     assert parse_guest_files('x\nfor name in a b; do\n') == ['a', 'b']
+
+
+def test_only_reviewed_worker_ssh_tunnel_templates_are_reference_inputs():
+    from gmail_search.deploy.plan import classify
+    templates=['deploy/public/worker/production/sshd-worker.conf',
+               'deploy/public/worker/production/gmail-worker-gateway-tunnel.service']
+    for path in templates:
+        batch=classify([path],[])
+        assert not batch.kinds and not batch.manual
+    unknown='deploy/public/worker/production/unreviewed-worker.service'
+    assert classify([unknown],[]).manual==[unknown]

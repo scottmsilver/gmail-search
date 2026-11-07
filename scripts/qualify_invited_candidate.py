@@ -13,9 +13,6 @@ import socket
 import sqlite3
 import uuid
 
-import httpx
-
-from gmail_search.gateway.capabilities import Capabilities
 from gmail_search.gateway.event_http import _settled_call
 from gmail_search.invited_config import load_runtime_config
 from gmail_search.invited_listeners import _build_server_config, _ListenerServer, _open_listener, _signal_owner
@@ -25,6 +22,7 @@ from gmail_search.pi_version import PI_VERSION
 HOST = '127.0.0.1'
 BROWSER_PORT = 8091
 GATEWAY_PORT = 8092
+GWS_VERSION = json.loads((Path(__file__).parents[1] / 'deploy/public/worker/gws-runtime-input.json').read_text())['version']
 SHELL_COMMAND = """python3 -c 'import json; print(json.load(open("/tmp/runtime/lib/pi-coding-agent/package.json"))["version"]); print(6*7)'"""
 SHELL_QUESTION = (
     'Deployment verification: use the native bash tool to execute exactly this command, '
@@ -43,100 +41,89 @@ def require_idle(config):
             raise RuntimeError('Existing runs must drain before candidate qualification')
 
 
-def _texts(value):
-    if isinstance(value, dict):
-        for key, child in value.items():
-            if key in ('text', 'stdout', 'output') and isinstance(child, str):
-                yield child
-            elif isinstance(child, (dict, list)):
-                yield from _texts(child)
-    elif isinstance(value, list):
-        for child in value:
-            yield from _texts(child)
-
-
 def require_proof(snapshot):
     if snapshot['state'] != 'completed' or snapshot['answer'].strip() != '42':
         raise RuntimeError('Candidate did not complete the requested answer')
-    events = [row['event'] for row in snapshot['events']]
-    starts = [e for e in events if e.get('type') == 'tool_start' and e.get('name') in ('bash', 'Bash')]
-    outputs = ['\n'.join(_texts(e.get('result'))) for e in events
-               if e.get('type') == 'tool_result' and e.get('name') in ('bash', 'Bash')
-               and not e.get('is_error')]
-    if not starts or not any(re.search(r'(?m)^42\s*$', output)
-            and re.search(r'(?m)^'+re.escape(PI_VERSION)+r'\s*$', output) for output in outputs):
+    if not any(re.search(r'(?m)^42\s*$', output)
+            and re.search(r'(?m)^'+re.escape(PI_VERSION)+r'\s*$', output)
+            for output in _matching_bash_outputs(snapshot, SHELL_COMMAND)):
         raise RuntimeError('Missing real shell computation and installed PI version proof')
 
 
-def require_document_proof(snapshot, attachment_id):
+def document_command(document_id):
+    if not isinstance(document_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{20,128}', document_id):
+        raise ValueError('Invalid qualification document ID')
+    # Only the safe aggregate marker reaches the tool result. Native output and
+    # diagnostics stay captured inside the VM, including on qualification failure.
+    source = """import json, subprocess
+try:
+    version_result = subprocess.run(['gws', '--version'], capture_output=True, text=True, check=True)
+    version = version_result.stdout.splitlines()[0].strip()
+    assert version == 'gws ' + EXPECTED_VERSION
+    params = json.dumps({'documentId': EXPECTED_DOCUMENT, 'includeTabsContent': True})
+    result = subprocess.run(['gws', 'docs', 'documents', 'get', '--params', params], capture_output=True, text=True, check=True)
+    document = json.loads(result.stdout)
+    assert document.get('documentId') == EXPECTED_DOCUMENT
+    pending, chars = [document], 0
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            run = value.get('textRun')
+            if isinstance(run, dict) and isinstance(run.get('content'), str):
+                chars += len(run['content'])
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+    assert chars > 0
+    print('GWS_DOCUMENT_PROOF ' + json.dumps({'document_id': EXPECTED_DOCUMENT, 'chars': chars, 'gws_version': EXPECTED_VERSION}))
+except Exception:
+    raise SystemExit('Native GWS qualification failed.') from None
+""".replace('EXPECTED_VERSION', repr(GWS_VERSION)).replace('EXPECTED_DOCUMENT', repr(document_id))
+    return "python3 - <<'PY'\n" + source + 'PY'
+
+
+def _matching_bash_outputs(snapshot, command):
+    pending = False
     for row in snapshot['events']:
         event = row['event']
-        if (event.get('type') != 'tool_result' or event.get('is_error')
-                or event.get('name') != 'mail_read_linked_document_batch'):
-            continue
-        envelope = event.get('result')
-        content = envelope.get('content') if isinstance(envelope, dict) else None
-        if not isinstance(content, list):
-            continue
-        # Decode the MCP envelope once. Document text inside that envelope is
-        # untrusted source content, never another tool result to inspect.
-        for block in content:
-            if not isinstance(block, dict) or block.get('type') != 'text' or not isinstance(block.get('text'), str):
+        if event.get('type') == 'tool_start':
+            args = event.get('args')
+            pending = (event.get('name') in ('bash', 'Bash') and isinstance(args, dict)
+                and args.get('command') == command)
+        elif event.get('type') == 'tool_result':
+            matched, pending = pending, False
+            if matched and event.get('name') in ('bash', 'Bash') and not event.get('is_error'):
+                result = event.get('result')
+                content = result.get('content') if isinstance(result, dict) else None
+                if isinstance(content, list):
+                    yield '\n'.join(block['text'] for block in content if isinstance(block, dict)
+                        and block.get('type') == 'text' and isinstance(block.get('text'), str))
+
+
+def require_document_proof(snapshot, document_id):
+    for output in _matching_bash_outputs(snapshot, document_command(document_id)):
+        for line in output.splitlines():
+            if not line.startswith('GWS_DOCUMENT_PROOF '):
                 continue
             try:
-                payload = json.loads(block['text'])
-            except (ValueError, TypeError):
+                proof = json.loads(line.removeprefix('GWS_DOCUMENT_PROOF '))
+            except ValueError:
                 continue
-            if not isinstance(payload, dict) or not isinstance(payload.get('results'), list):
-                continue
-            for item in payload['results']:
-                if not isinstance(item, dict) or item.get('input', {}).get('attachment_id') != attachment_id:
-                    continue
-                result = item.get('result')
-                if (isinstance(result, dict) and result.get('attachment_id') == attachment_id
-                        and isinstance(result.get('text'), str) and result['text']
-                        and result.get('page_complete') is True and result.get('source_url')):
-                    return {'guest_document_chars': len(result['text']), 'guest_document_page_complete': True}
-    raise RuntimeError('Missing successful document content from the jailed MCP tool')
+            if (isinstance(proof, dict) and set(proof) == {'document_id', 'chars', 'gws_version'}
+                    and proof['document_id'] == document_id and proof['gws_version'] == GWS_VERSION
+                    and type(proof['chars']) is int and proof['chars'] > 0):
+                return {'guest_document_chars': proof['chars'], 'guest_document_id': document_id,
+                    'gws_version': GWS_VERSION}
+    raise RuntimeError('Missing successful native GWS document read from the jailed bash tool')
 
 
-def qualification_question(attachment_id):
-    if attachment_id is None:
+def qualification_question(document_id):
+    if document_id is None:
         return SHELL_QUESTION
-    arguments = json.dumps({'items': [{'attachment_id': attachment_id, 'offset': 0, 'limit': 1000}]})
-    return (SHELL_QUESTION+'\nAfter the shell check, use mail_read_linked_document_batch with '
-        +arguments+' to read this mail-linked document through the mail tool. '
-        'Do not read other mail or documents. Do not quote the document. Your final answer must be exactly 42.')
-
-
-async def read_checks(runtime, owner, attachment_id):
-    lease = runtime.runs.registry.start_run(owner.id, 'gms-document-qa-'+uuid.uuid4().hex,
-        request_key=uuid.uuid4().hex, writer=False, budget_id=owner.budget_id, deadline_ttl=60)
-    try:
-        token = Capabilities(runtime.runs.registry).issue(lease.run_id, audience='retrieval',
-            operations={'document.read', 'query.emails'}, ttl=60).secret
-        async with httpx.AsyncClient(trust_env=False, timeout=15) as client:
-            headers = {'Authorization': 'Bearer '+token}
-            response = await client.post(f'http://{HOST}:{GATEWAY_PORT}/v1/documents/read',
-                headers=headers, json={'attachment_id': attachment_id})
-            response.raise_for_status()
-            document = response.json()
-            if not document.get('text') or not document.get('source_url'):
-                raise RuntimeError('Linked document returned no readable source')
-            filters = {'subject_contains': 'Weekly', 'date_from': '2026-06-26', 'limit': 1}
-            response = await client.post(f'http://{HOST}:{GATEWAY_PORT}/v1/query-emails', headers=headers, json=filters)
-            response.raise_for_status()
-            inventory = response.json()
-            if inventory.get('next_cursor'):
-                response = await client.post(f'http://{HOST}:{GATEWAY_PORT}/v1/query-emails',
-                    headers=headers, json={**filters, 'cursor': inventory['next_cursor']})
-                response.raise_for_status()
-                if {r['thread_id'] for r in inventory['results']} & {r['thread_id'] for r in response.json()['results']}:
-                    raise RuntimeError('Inventory repeated its cursor boundary')
-            return {'document_chars': len(document['text']), 'document_scope': document['source_scope'],
-                    'inventory_page_complete': inventory['coverage']['page_complete']}
-    finally:
-        runtime.runs.registry.cancel(lease.run_id)
+    return (SHELL_QUESTION+'\nAfter the shell check, use the native bash tool to execute exactly this command:\n'
+        +document_command(document_id)+'\nThis reads only the specified document with the native gws binary. '
+        'Do not read other mail or documents or print document content, credentials or provider diagnostics. '
+        'Keep the safe proof marker in the bash tool output. Your final answer must be exactly 42.')
 
 
 async def claim_conversation(conversations, owner, conversation, claimed):
@@ -146,7 +133,7 @@ async def claim_conversation(conversations, owner, conversation, claimed):
     await _settled_call(claim)
 
 
-async def qualify(config, owner_id, *, runtime_name='pi_gemini', attachment_id=None):
+async def qualify(config, owner_id, *, runtime_name='pi_gemini', document_id=None):
     owner = next((o for o in config.owners if o.id == owner_id), None)
     if owner is None:
         raise ValueError('Choose a configured owner for qualification')
@@ -166,7 +153,7 @@ async def qualify(config, owner_id, *, runtime_name='pi_gemini', attachment_id=N
                             raise RuntimeError('Private gateway failed to start')
                         await asyncio.sleep(.05)
                 await claim_conversation(runtime.conversations, owner.id, conversation, claimed)
-                run = await runtime.runs.start(owner.id, conversation, qualification_question(attachment_id), runtime_name)
+                run = await runtime.runs.start(owner.id, conversation, qualification_question(document_id), runtime_name)
                 async with asyncio.timeout(240):
                     while True:
                         snapshot = await asyncio.to_thread(runtime.runs.snapshot, owner.id, conversation, run)
@@ -174,9 +161,7 @@ async def qualify(config, owner_id, *, runtime_name='pi_gemini', attachment_id=N
                             break
                         await asyncio.sleep(.25)
                 require_proof(snapshot)
-                checks = require_document_proof(snapshot, attachment_id) if attachment_id else {}
-                if attachment_id:
-                    checks.update(await read_checks(runtime, owner, attachment_id))
+                checks = require_document_proof(snapshot, document_id) if document_id else {}
                 result = {'jailed_runtime': 'passed', 'pi_version': PI_VERSION,
                           'shell_computation': 42, **checks}
             finally:
@@ -199,7 +184,7 @@ async def run_with_signals(args):
             task.cancel()
     with _signal_owner(cancel_once):
         await qualify(load_runtime_config(args.config), args.owner_id,
-            runtime_name=args.runtime, attachment_id=args.document_attachment_id)
+            runtime_name=args.runtime, document_id=args.document_id)
 
 
 def main():
@@ -207,7 +192,7 @@ def main():
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--owner-id', required=True)
     parser.add_argument('--runtime', default='pi_gemini')
-    parser.add_argument('--document-attachment-id', type=int)
+    parser.add_argument('--document-id')
     args = parser.parse_args()
     asyncio.run(run_with_signals(args))
 

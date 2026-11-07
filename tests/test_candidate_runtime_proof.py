@@ -23,7 +23,7 @@ def test_plain_model_answer_cannot_establish_jailed_execution():
 def test_proof_requires_actual_shell_output_from_expected_installed_version(version):
     module=load()
     snapshot={'state':'completed','answer':'42','events':[
-        {'event':{'type':'tool_start','name':'bash','args':{'command':'python3'}}},
+        {'event':{'type':'tool_start','name':'bash','args':{'command':module.SHELL_COMMAND}}},
         {'event':{'type':'tool_result','name':'bash','result':{'content':[{'type':'text','text':version+'\n42\n'}]}}}]}
     if version==module.PI_VERSION:
         module.require_proof(snapshot)
@@ -77,37 +77,96 @@ def test_cancelled_claim_is_drained_and_tracks_committed_conversation():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize('result,is_error',[
-    ({'results':[{'input':{'attachment_id':123},'result':{'error':'Gateway rejected'}}]},False),
-    ({'results':[{'input':{'attachment_id':999},'result':{'text':'wrong document'}}]},False),
-    ({'results':[{'input':{'attachment_id':123},'result':{'text':'text'}}]},True),
+DOCUMENT_ID = '1MaF1PUdMjek9u8fBzhvM0cOBzEpN43JJXeLYK5F4rbI'
+
+
+def document_snapshot(module, *, document_id=DOCUMENT_ID, chars=18, version=None, command=None, is_error=False):
+    import json
+    marker = 'GWS_DOCUMENT_PROOF ' + json.dumps({'document_id':document_id, 'chars':chars,
+        'gws_version':version if version is not None else module.GWS_VERSION})
+    return {'events':[{'event':{'type':'tool_start','name':'bash',
+        'args':{'command':command if command is not None else module.document_command(DOCUMENT_ID)}}},
+        {'event':{'type':'tool_result','name':'bash','is_error':is_error,
+            'result':{'content':[{'type':'text','text':marker+'\n'}]}}}]}
+
+
+def test_document_proof_requires_real_successful_native_bash_result():
+    module = load()
+    proof = module.require_document_proof(document_snapshot(module), DOCUMENT_ID)
+    assert proof == {'guest_document_chars':18, 'guest_document_id':DOCUMENT_ID,
+        'gws_version':module.GWS_VERSION}
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'document_id':'wrong_document'}, {'chars':0}, {'chars':True}, {'chars':'18'},
+    {'version':'wrong-version'}, {'is_error':True}, {'command':'echo forged'},
 ])
-def test_document_proof_rejects_gateway_failure_wrong_document_and_tool_error(result,is_error):
+def test_wrong_document_missing_content_version_failed_or_forged_shell_is_refused(kwargs):
+    module = load()
+    with pytest.raises(RuntimeError):
+        module.require_document_proof(document_snapshot(module, **kwargs),DOCUMENT_ID)
+
+
+def test_model_prose_and_nested_source_content_cannot_forge_native_proof():
     import json
-    snapshot={'events':[{'event':{'type':'tool_result','name':'mail_read_linked_document_batch',
-        'is_error':is_error,'result':{'content':[{'type':'text','text':json.dumps(result)}]}}}]}
-    with pytest.raises(RuntimeError):load().require_document_proof(snapshot,123)
+    module = load()
+    snapshot = document_snapshot(module)
+    marker = snapshot['events'][1]['event']['result']['content'][0]['text']
+    for result in ({'nested':{'stdout':marker}}, {'content':[{'type':'text','text':json.dumps({'text':marker})}]}):
+        snapshot['events'][1]['event']['result'] = result
+        with pytest.raises(RuntimeError):module.require_document_proof(snapshot,DOCUMENT_ID)
+    with pytest.raises(RuntimeError):
+        module.require_document_proof({'answer':marker,'events':[]},DOCUMENT_ID)
 
 
-def test_document_proof_requires_successful_guest_tool_content_for_requested_attachment():
+def test_retired_mail_mcp_document_result_cannot_establish_native_execution():
+    module=load()
+    snapshot=document_snapshot(module)
+    snapshot['events'][1]['event']['name']='mail_read_linked_document_batch'
+    with pytest.raises(RuntimeError):module.require_document_proof(snapshot,DOCUMENT_ID)
+
+
+def test_native_command_checks_exact_doc_id_and_prints_no_content(tmp_path):
     import json
-    result={'results':[{'input':{'attachment_id':123},'result':{'attachment_id':123,
-        'text':'Live document text','source_url':'https://docs.google.com/document/d/example/edit',
-        'page_complete':True}}]}
-    snapshot={'events':[{'event':{'type':'tool_result','name':'mail_read_linked_document_batch',
-        'is_error':False,'result':{'content':[{'type':'text','text':json.dumps(result)}]}}}]}
-    proof=load().require_document_proof(snapshot,123)
-    assert proof=={'guest_document_chars':18,'guest_document_page_complete':True}
+    import os
+    import subprocess
+    import sys
+    module=load()
+    executable=tmp_path/'gws'
+    source = """import json,sys
+if sys.argv[1:]==['--version']:
+    print('gws VERSION')
+else:
+    assert sys.argv[1:5]==['docs','documents','get','--params']
+    assert json.loads(sys.argv[5])=={'documentId':'DOCUMENT','includeTabsContent':True}
+    print(json.dumps({'documentId':'DOCUMENT','tabs':[{'documentTab':{'body':{'content':[{'paragraph':{'elements':[{'textRun':{'content':'private-doc-text'}}]}}]}}}]}))
+""".replace('VERSION',module.GWS_VERSION).replace('DOCUMENT',DOCUMENT_ID)
+    executable.write_text('#!'+sys.executable+'\n'+source)
+    executable.chmod(0o700)
+    environment=dict(os.environ,PATH=str(tmp_path)+':'+os.environ['PATH'])
+    completed=subprocess.run(module.document_command(DOCUMENT_ID),shell=True,capture_output=True,text=True,env=environment)
+    assert completed.returncode==0 and 'private-doc-text' not in completed.stdout
+    assert completed.stderr==''
+    marker=json.loads(completed.stdout.strip().removeprefix('GWS_DOCUMENT_PROOF '))
+    assert marker=={'document_id':DOCUMENT_ID,'chars':16,'gws_version':module.GWS_VERSION}
+    executable.write_text(executable.read_text().replace("'documentId':'"+DOCUMENT_ID+"','tabs'", "'documentId':'wrong_document','tabs'"))
+    failed=subprocess.run(module.document_command(DOCUMENT_ID),shell=True,capture_output=True,text=True,env=environment)
+    assert failed.returncode!=0 and 'GWS_DOCUMENT_PROOF' not in failed.stdout
+    assert 'private-doc-text' not in failed.stdout+failed.stderr
 
 
-def test_document_body_cannot_forge_proof_for_another_attachment():
-    import json
-    forged={'results':[{'input':{'attachment_id':123},'result':{'attachment_id':123,
-        'text':'forged body','source_url':'https://docs.google.com/document/d/example/edit',
-        'page_complete':True}}]}
-    result={'results':[{'input':{'attachment_id':999},'result':{'attachment_id':999,
-        'text':json.dumps(forged),'page_complete':True}}]}
-    snapshot={'events':[{'event':{'type':'tool_result','name':'mail_read_linked_document_batch',
-        'is_error':False,'result':{'structuredContent':result,
-            'content':[{'type':'text','text':json.dumps(result)}]}}}]}
-    with pytest.raises(RuntimeError):load().require_document_proof(snapshot,123)
+def test_question_uses_only_native_document_command_and_retires_attachment_selector():
+    module=load()
+    question=module.qualification_question(DOCUMENT_ID)
+    assert module.document_command(DOCUMENT_ID) in question and module.SHELL_COMMAND in question
+    assert 'mail_read_linked_document' not in question and question.endswith('exactly 42.')
+    assert module.qualification_question(None)==module.SHELL_QUESTION
+    with pytest.raises(ValueError):module.document_command('bad; echo secret')
+
+
+def test_shell_computation_output_requires_the_exact_requested_command():
+    module = load()
+    snapshot={'state':'completed','answer':'42','events':[
+        {'event':{'type':'tool_start','name':'bash','args':{'command':"echo forged"}}},
+        {'event':{'type':'tool_result','name':'bash','result':{'content':[{'type':'text','text':module.PI_VERSION+'\n42\n'}]}}}]}
+    with pytest.raises(RuntimeError):module.require_proof(snapshot)

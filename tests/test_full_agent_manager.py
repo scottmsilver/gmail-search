@@ -299,3 +299,22 @@ def test_controller_and_manager_agree_on_vm_limits():
     from gmail_search.gateway.full_agent_remote import FULL_LIMITS
     limits=mod.Limits()
     assert (FULL_LIMITS.vcpus,FULL_LIMITS.memory_mib,FULL_LIMITS.pids)==(limits.vcpus,limits.memory_mib,limits.pids)
+
+
+def test_runtime_session_enables_only_fixed_google_egress_forward(tmp_path,monkeypatch):
+    import firecracker_backend
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix='gws-relay-') as directory:
+        root=Path(directory)
+        monkeypatch.setattr(firecracker_backend,'JAILS',root)
+        monkeypatch.setattr(mod.os,'chown',lambda *args:None)
+        handle='3'*32
+        (root/handle/'root').mkdir(parents=True)
+        session=mod.RuntimeSession(handle)
+        cancel=threading.Event();cancel.set()
+        try:
+            session.bootstrap(handle,b'',cancel)
+            assert session.relay.egress_port==18082
+            assert session.relay.upstream_port==18081
+        finally:session.close()
+        assert not session.thread.is_alive()

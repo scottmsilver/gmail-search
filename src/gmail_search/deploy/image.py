@@ -3,7 +3,8 @@
 Inputs: the runtime trees fingerprinted in
 deploy/public/worker/pi-1.5-runtime-inputs.json (node `bin/`, `lib/`, and the
 locked Pi packages), cached once under `image_inputs_cache/<manifest digest>/`
-and re-verified against the manifest on every build; plus the committed guest
+and re-verified against the manifest on every build; the native GWS binary
+pinned in gws-runtime-input.json, cached at gws/<sha256>/gws; plus the committed guest
 files (the list in prepare-full-agent-runtime.sh) and workflow agents. The jiti
 cache is warmed at the guest's paths and the squashfs is built with fixed
 timestamps, so the same commit always gives the same bytes. The result must
@@ -19,10 +20,13 @@ import json
 from pathlib import Path
 import re
 import shutil
+import stat
+import tempfile
 
 WORKER = Path('deploy/public/worker')
 PREPARE = WORKER / 'prepare-full-agent-runtime.sh'
 MANIFEST = WORKER / 'pi-1.5-runtime-inputs.json'
+GWS_MANIFEST = WORKER / 'gws-runtime-input.json'
 PIN_FILES = (WORKER / 'firecracker_backend.py', Path('tests/test_production_worker_profile.py'),
              WORKER / 'production/README.md')
 PIN = re.compile(r"AGENT_FULL_PIN = '([0-9a-f]{64})'")
@@ -107,6 +111,52 @@ def seed_inputs(repo: Path, cache: Path, source_root: Path) -> Path:
     return target
 
 
+def gws_manifest(repo: Path) -> dict:
+    """The independently pinned native Linux executable; no npm tree changes."""
+    try:
+        value = json.loads((repo / GWS_MANIFEST).read_text())
+        if (type(value) is not dict or set(value) != {'version', 'platform', 'sha256'}
+                or type(value['version']) is not str or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', value['version'])
+                or value['platform'] != 'linux-x86_64' or type(value['sha256']) is not str
+                or not re.fullmatch(r'[0-9a-f]{64}', value['sha256'])):
+            raise ValueError()
+        return value
+    except (OSError, ValueError, TypeError):
+        raise ImageError(f'invalid native GWS manifest at {GWS_MANIFEST}') from None
+
+
+def gws_inputs_file(repo: Path, cache: Path) -> Path:
+    return cache / 'gws' / gws_manifest(repo)['sha256'] / 'gws'
+
+
+def verify_gws_input(repo: Path, path: Path) -> None:
+    expected = gws_manifest(repo)['sha256']
+    try:
+        info = path.stat(follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or sha256_file(path) != expected:
+            raise ImageError(f'native GWS input at {path} does not match {GWS_MANIFEST}')
+    except OSError:
+        raise ImageError(f'no native GWS input at {path}; seed it with '
+                         'image.seed_gws_inputs(repo, cache, source_binary)') from None
+
+
+def seed_gws_inputs(repo: Path, cache: Path, source: Path) -> Path:
+    """Verify and atomically cache the pinned executable; leave the Node cache alone."""
+    verify_gws_input(repo, source)
+    target = gws_inputs_file(repo, cache)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.gws-', delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        shutil.copyfile(source, temporary)
+        temporary.chmod(0o755)
+        verify_gws_input(repo, temporary)
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target
+
+
 def stage_root(repo: Path, cache: Path, root: Path) -> None:
     """Assemble the image tree: verified inputs, guest files, workflow agents."""
     inputs = inputs_dir(repo, cache)
@@ -114,10 +164,15 @@ def stage_root(repo: Path, cache: Path, root: Path) -> None:
         raise ImageError(f'no verified image inputs at {inputs}; seed them with '
                          f'`scripts/deploy.sh --seed-image-inputs <extracted image root>`')
     verify_inputs(repo, inputs)
+    native_gws = gws_inputs_file(repo, cache)
+    verify_gws_input(repo, native_gws)
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir(parents=True)
     for name in ('bin', 'lib', 'pi-pkgs'):
         shutil.copytree(inputs / name, root / name, symlinks=True)
+    shutil.copyfile(native_gws, root / 'gws')
+    (root / 'gws').chmod(0o755)
+    verify_gws_input(repo, root / 'gws')
     for name in guest_files(repo):
         shutil.copy2(repo / WORKER / name, root / name)
     shutil.copytree(repo / WORKER / 'workflow-agents', root / 'workflow-agents')

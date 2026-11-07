@@ -77,7 +77,7 @@ def _log_timing(request, response, started):
     log('gateway %s %s %d %.0fms', request.method, request.url.path, response.status_code, elapsed_ms)
 
 
-def create_gateway_app(service: RunQueryService, *, artifacts=None, retrieval=None, search=None, facts=None, metadata=None, linked_documents=None, attachment_reads=None, raw_attachments=None, attachments=None, anthropic=None, gemini=None, openrouter=None, events=None, judge=None, on_refused=None) -> FastAPI:
+def create_gateway_app(service: RunQueryService, *, artifacts=None, retrieval=None, search=None, facts=None, metadata=None, attachment_reads=None, raw_attachments=None, attachments=None, anthropic=None, gemini=None, openrouter=None, events=None, judge=None, on_refused=None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware('http')
@@ -145,9 +145,6 @@ def create_gateway_app(service: RunQueryService, *, artifacts=None, retrieval=No
         from .metadata_http import add_metadata_routes
         add_metadata_routes(app, metadata, _token, _json_body)
 
-    if linked_documents is not None:
-        from .linked_document_http import add_linked_document_routes
-        add_linked_document_routes(app, linked_documents, _token, _json_body)
 
     if attachment_reads is not None:
         from .attachment_read_http import add_attachment_read_routes
