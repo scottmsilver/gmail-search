@@ -1,6 +1,7 @@
 """Synthetic worker relay reconstructs framing and never follows guest routing."""
 import importlib.util
 import http.server
+import json
 from pathlib import Path
 import socket
 import threading
@@ -16,9 +17,21 @@ spec.loader.exec_module(relay)
 def server(tmp_path):
     received=[]
     raw_options={}
+    response_options={}
     class Upstream(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             received.append((self.path,dict(self.headers),self.rfile.read(int(self.headers['Content-Length']))))
+            if self.path in response_options:
+                options = response_options[self.path]
+                payload = options['payload']
+                self.send_response(options['status'])
+                for name, value in options.get('headers', [('Content-Type','application/json'), ('Content-Length',str(len(payload)))]):
+                    self.send_header(name, value)
+                self.send_header('Set-Cookie', 'private-upstream-cookie')
+                self.send_header('X-Provider-Detail', 'private-provider-detail')
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if self.path == '/v1/attachment/raw':
                 payload = raw_options.get('payload', b'framed-synthetic-bytes')
                 self.send_response(raw_options.get('status', 200))
@@ -48,18 +61,18 @@ def server(tmp_path):
     proxy=relay.Relay(tmp_path/'relay.sock',upstream.server_port)
     threads=[threading.Thread(target=s.serve_forever,kwargs={'poll_interval':.01},daemon=True) for s in (upstream,proxy)]
     for t in threads: t.start()
-    try: yield tmp_path/'relay.sock',received,raw_options
+    try: yield tmp_path/'relay.sock',received,raw_options,response_options
     finally:
         for s in (proxy,upstream): s.shutdown(); s.server_close()
         for t in threads: t.join(2)
 
 
-def request(server,path='/v1/messages?beta=true',extra=b'',body=b'{}',base=True):
+def request(server,path='/v1/messages?beta=true',extra=b'',body=b'{}',base=True,method='POST'):
     with socket.socket(socket.AF_UNIX) as sock:
         sock.settimeout(3)
         sock.connect(str(server[0]))
         headers=b'x-api-key: synthetic\r\nContent-Length: '+str(len(body)).encode()+b'\r\nContent-Type: application/json\r\n' if base else b''
-        sock.sendall(b'POST '+path.encode()+b' HTTP/1.1\r\nHost: evil.example\r\n'+headers+extra+b'\r\n'+body)
+        sock.sendall(method.encode()+b' '+path.encode()+b' HTTP/1.1\r\nHost: evil.example\r\n'+headers+extra+b'\r\n'+body)
         chunks=[]
         while chunk:=sock.recv(65536): chunks.append(chunk)
         return b''.join(chunks)
@@ -82,6 +95,88 @@ def test_typed_thread_route_only_forwards_exact_path(server):
     for path in ('/v1/thread?owner=bob', '/v1/thread/other', '/v1/%74hread'):
         assert request(server, path).startswith(b'HTTP/1.1 400')
     assert not server[1]
+
+
+def test_document_read_forwards_exact_post_with_normalized_auth_and_body(server):
+    body = b'{"attachment_id":4609792,"offset":0,"limit":20000}'
+    result = request(server, '/v1/documents/read', extra=b'X-User-ID: bob\r\n', body=body)
+    assert result.startswith(b'HTTP/1.1 200') and result.endswith(b'{}')
+    path, headers, forwarded_body = server[1][0]
+    assert path == '/v1/documents/read' and forwarded_body == body
+    assert headers['Authorization'] == 'Bearer synthetic'
+    assert headers['Host'].startswith('127.0.0.1:')
+    assert 'x-api-key' not in headers and 'X-User-ID' not in headers
+
+
+@pytest.mark.parametrize('path,method', [
+    ('/v1/documents/read', 'GET'), ('/v1/documents/read?', 'POST'),
+    ('/v1/documents/read?owner=bob', 'POST'), ('/v1/documents/read/other', 'POST'),
+    ('/v1/documents/%72ead', 'POST'), ('/v1/documents/other', 'POST'),
+    ('http://evil.example/v1/documents/read', 'POST'),
+])
+def test_document_read_rejects_other_methods_and_path_variants(server, path, method):
+    assert request(server, path, method=method).startswith(b'HTTP/1.1 400')
+    assert not server[1]
+
+
+@pytest.mark.parametrize('reason,status', [
+    ('drive_permission_missing',403), ('source_access_denied',403), ('account_mismatch',403),
+    ('not_connected',403), ('not_found',404), ('not_linked_document',400),
+    ('unsupported_document',422), ('provider_error',502), ('response_too_large',502),
+    ('busy',503), ('not_configured',503),
+])
+def test_document_errors_preserve_only_fixed_reason_and_matching_status(server, reason, status):
+    server[3]['/v1/documents/read'] = {
+        'status': status,
+        'payload': json.dumps({'error':'private-provider-output', 'reason':reason, 'details':'private-details'}).encode(),
+    }
+    result = request(server, '/v1/documents/read')
+    headers, payload = result.split(b'\r\n\r\n', 1)
+    assert headers.startswith(f'HTTP/1.1 {status} '.encode())
+    assert json.loads(payload) == {'error':'Linked document is unavailable.', 'reason':reason}
+    assert b'Content-Type: application/json\r\n' in headers+b'\r\n'
+    assert b'Content-Length: '+str(len(payload)).encode()+b'\r\n' in headers+b'\r\n'
+    assert b'Cache-Control: no-store' in headers
+    assert b'private-' not in result and b'Set-Cookie:' not in headers and b'X-Provider-Detail:' not in headers
+
+
+@pytest.mark.parametrize('status,payload', [
+    (403,b'{"reason":"provider_error"}'), (500,b'{"reason":"provider_error"}'),
+    (403,b'{"reason":"unknown-private-reason"}'), (403,b'{"reason":null}'),
+    (403,b'{"reason":true}'), (403,b'{"reason":[]}'), (403,b'{}'),
+    (403,b'[{"reason":"source_access_denied"}]'), (403,b'not json'),
+    (403,b'{"reason":"source_access_denied","error":"\xff"}'),
+    (403,b'{"reason":"source_access_denied","error":"'+b'x'*4096+b'"}'),
+    (403,b'['*1100+b']'*1100),
+])
+def test_document_errors_reject_unknown_mismatched_malformed_and_oversized_responses(server, status, payload):
+    server[3]['/v1/documents/read'] = {'status':status, 'payload':payload}
+    result = request(server, '/v1/documents/read')
+    assert result.startswith(b'HTTP/1.1 400 Relay request rejected')
+    assert b'private-' not in result and b'Set-Cookie:' not in result
+
+
+@pytest.mark.parametrize('headers', [
+    [('Content-Type','text/plain'), ('Content-Length','33')],
+    [('Content-Type','application/json')],
+    [('Content-Type','application/json'), ('Content-Length','33'), ('Content-Length','33')],
+    [('Content-Type','application/json'), ('Content-Type','application/json'), ('Content-Length','33')],
+    [('Content-Type','application/json'), ('Content-Length','033')],
+    [('Content-Type','application/json'), ('Content-Length','4097')],
+    [('Content-Type','application/json'), ('Content-Length','33'), ('Content-Encoding','gzip')],
+    [('Content-Type','application/json'), ('Content-Length','33'), ('Transfer-Encoding','chunked')],
+    [('Content-Type','application/json'), ('Content-Length','100')],
+])
+def test_document_errors_reject_invalid_upstream_framing(server, headers):
+    server[3]['/v1/documents/read'] = {
+        'status':403, 'payload':b'{"reason":"source_access_denied"}', 'headers':headers,
+    }
+    assert request(server, '/v1/documents/read').startswith(b'HTTP/1.1 400 Relay request rejected')
+
+
+def test_other_routes_still_reject_known_document_error_responses(server):
+    server[3]['/v1/thread'] = {'status':503, 'payload':b'{"reason":"busy"}'}
+    assert request(server, '/v1/thread').startswith(b'HTTP/1.1 400 Relay request rejected')
 
 
 def test_attachment_parser_route_has_no_path_or_owner_query(server):

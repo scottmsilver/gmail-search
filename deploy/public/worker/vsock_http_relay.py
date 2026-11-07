@@ -26,6 +26,41 @@ import uuid
 MAX_BODY = 20 * 1024**2
 MAX_RESPONSE = 32 * 1024**2
 MAX_RAW_RESPONSE = 4 + 4096 + 10 * 1024**2
+MAX_DOCUMENT_ERROR = 4096
+DOCUMENT_ERROR_STATUSES = {
+    'drive_permission_missing': 403, 'source_access_denied': 403,
+    'account_mismatch': 403, 'not_connected': 403, 'not_found': 404,
+    'not_linked_document': 400, 'unsupported_document': 422,
+    'provider_error': 502, 'response_too_large': 502,
+    'busy': 503, 'not_configured': 503,
+}
+
+
+def _sanitized_document_error(response, deadline):
+    """Accept bounded gateway classifications; never publish provider details."""
+    lengths = response.headers.get_all('Content-Length') or []
+    if (response.status not in DOCUMENT_ERROR_STATUSES.values()
+            or response.headers.get_all('Content-Type') != ['application/json']
+            or len(lengths) != 1 or not re.fullmatch('[1-9][0-9]{0,3}', lengths[0])
+            or int(lengths[0]) > MAX_DOCUMENT_ERROR
+            or response.headers.get_all('Transfer-Encoding')
+            or response.headers.get_all('Content-Encoding')):
+        raise ValueError()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ValueError()
+    response.fp.raw._sock.settimeout(min(60, remaining))
+    body = response.read(int(lengths[0]))
+    if len(body) != int(lengths[0]):
+        raise ValueError()
+    try:
+        value = json.loads(body.decode('utf-8'))
+    except RecursionError:
+        raise ValueError() from None
+    reason = value.get('reason') if type(value) is dict else None
+    if type(reason) is not str or DOCUMENT_ERROR_STATUSES.get(reason) != response.status:
+        raise ValueError()
+    return json.dumps({'error': 'Linked document is unavailable.', 'reason': reason}).encode()
 
 
 class HeaderReader:
@@ -152,6 +187,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.path
         if self.command=='POST' and self.path=='/v1/chat/completions':  # OpenRouter-served Pi models
             return self.path
+        if self.command=='POST' and self.path=='/v1/documents/read':
+            return self.path
         if self.command=='POST' and parsed.path in ('/v1/sql', '/v1/thread', '/v1/search', '/v1/find-facts', '/v1/judge', '/v1/query-emails', '/v1/attachment/parse', '/v1/attachment/meta', '/v1/attachment/text', '/v1/attachment/list', '/v1/attachment/raw', '/v1/events') and not query:
             return parsed.path
         if self.command=='GET' and parsed.path=='/v1/schema' and not query:
@@ -228,7 +265,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             response=upstream.getresponse()
             expected_status=201 if route.startswith('/v1/artifacts?') else 200
             if response.status!=expected_status:
-                raise ValueError()
+                if route != '/v1/documents/read':
+                    raise ValueError()
+                payload = _sanitized_document_error(response, response_deadline)
+                self.send_response(response.status)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(payload)))
+                self.send_header('Connection', 'close')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                started = True
+                self.wfile.write(payload)
+                return
             response_length = None
             if raw_response:
                 raw_types = response.headers.get_all('Content-Type') or []

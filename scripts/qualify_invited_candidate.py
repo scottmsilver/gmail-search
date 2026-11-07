@@ -68,6 +68,47 @@ def require_proof(snapshot):
         raise RuntimeError('Missing real shell computation and installed PI version proof')
 
 
+def require_document_proof(snapshot, attachment_id):
+    for row in snapshot['events']:
+        event = row['event']
+        if (event.get('type') != 'tool_result' or event.get('is_error')
+                or event.get('name') != 'mail_read_linked_document_batch'):
+            continue
+        envelope = event.get('result')
+        content = envelope.get('content') if isinstance(envelope, dict) else None
+        if not isinstance(content, list):
+            continue
+        # Decode the MCP envelope once. Document text inside that envelope is
+        # untrusted source content, never another tool result to inspect.
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') != 'text' or not isinstance(block.get('text'), str):
+                continue
+            try:
+                payload = json.loads(block['text'])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(payload, dict) or not isinstance(payload.get('results'), list):
+                continue
+            for item in payload['results']:
+                if not isinstance(item, dict) or item.get('input', {}).get('attachment_id') != attachment_id:
+                    continue
+                result = item.get('result')
+                if (isinstance(result, dict) and result.get('attachment_id') == attachment_id
+                        and isinstance(result.get('text'), str) and result['text']
+                        and result.get('page_complete') is True and result.get('source_url')):
+                    return {'guest_document_chars': len(result['text']), 'guest_document_page_complete': True}
+    raise RuntimeError('Missing successful document content from the jailed MCP tool')
+
+
+def qualification_question(attachment_id):
+    if attachment_id is None:
+        return SHELL_QUESTION
+    arguments = json.dumps({'items': [{'attachment_id': attachment_id, 'offset': 0, 'limit': 1000}]})
+    return (SHELL_QUESTION+'\nAfter the shell check, use mail_read_linked_document_batch with '
+        +arguments+' to read this mail-linked document through the mail tool. '
+        'Do not read other mail or documents. Do not quote the document. Your final answer must be exactly 42.')
+
+
 async def read_checks(runtime, owner, attachment_id):
     lease = runtime.runs.registry.start_run(owner.id, 'gms-document-qa-'+uuid.uuid4().hex,
         request_key=uuid.uuid4().hex, writer=False, budget_id=owner.budget_id, deadline_ttl=60)
@@ -125,7 +166,7 @@ async def qualify(config, owner_id, *, runtime_name='pi_gemini', attachment_id=N
                             raise RuntimeError('Private gateway failed to start')
                         await asyncio.sleep(.05)
                 await claim_conversation(runtime.conversations, owner.id, conversation, claimed)
-                run = await runtime.runs.start(owner.id, conversation, SHELL_QUESTION, runtime_name)
+                run = await runtime.runs.start(owner.id, conversation, qualification_question(attachment_id), runtime_name)
                 async with asyncio.timeout(240):
                     while True:
                         snapshot = await asyncio.to_thread(runtime.runs.snapshot, owner.id, conversation, run)
@@ -133,7 +174,9 @@ async def qualify(config, owner_id, *, runtime_name='pi_gemini', attachment_id=N
                             break
                         await asyncio.sleep(.25)
                 require_proof(snapshot)
-                checks = await read_checks(runtime, owner, attachment_id) if attachment_id else {}
+                checks = require_document_proof(snapshot, attachment_id) if attachment_id else {}
+                if attachment_id:
+                    checks.update(await read_checks(runtime, owner, attachment_id))
                 result = {'jailed_runtime': 'passed', 'pi_version': PI_VERSION,
                           'shell_computation': 42, **checks}
             finally:
