@@ -25,8 +25,10 @@ def row(*,owner='alice',aid=1,text_chars=4,filename='file.pdf'):
 class Gateway:
     def __init__(self,rows=None,*,complete=True,text=False):
         self.rows=tuple(rows if rows is not None else [row()])
+        if text:
+            self.rows=tuple(item+(None,) if len(item)==len(ar.METADATA_COLUMNS)+1 else item for item in self.rows)
         self.complete=complete
-        self.columns=ar.METADATA_COLUMNS+(('text_page',) if text else ())
+        self.columns=ar.METADATA_COLUMNS+(('text_page','image_description') if text else ())
         self.calls=[]
     async def query(self,owner,query):
         self.calls.append((owner,query))
@@ -63,7 +65,7 @@ async def test_text_substring_page_and_offset_ceiling():
     assert page.text=='abcdefghij' and page.next_offset==30 and not page.stored_text_complete
     assert page.page_complete and page.total_chars==100
     assert 'pg_catalog.substr(a.extracted_text, 21, 10)' in api.calls[0][1]
-    api.rows=(row(text_chars=2147483647)+('z',),)
+    api.rows=(row(text_chars=2147483647)+('z',None),)
     page=await ar.OwnerAttachmentReader(api).text_page('alice',1,offset=2147483646,limit=1,**options())
     assert page.next_offset is None and page.page_complete
     assert '2147483647, 1' in api.calls[-1][1]
@@ -257,3 +259,37 @@ async def test_real_maximum_accepted_offset_and_empty_vs_missing(database):
     assert missing.text is None and not missing.stored_text_complete
     page=await reader.text_page(owner,3,offset=2147483646,limit=100000,**options())
     assert page.text=='' and page.next_offset is None and page.page_complete
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transcript,chars,state", [(None, None, "missing"), ("", 0, "empty"), ("TOTAL $42", 9, "present")])
+async def test_visual_description_is_separate_from_stored_transcription(transcript, chars, state):
+    api = Gateway([row(text_chars=chars)+(transcript, "A receipt on a wooden table.")], text=True)
+    api.columns = ar.METADATA_COLUMNS + ("text_page", "image_description")
+    page = await ar.OwnerAttachmentReader(api).text_page("alice", 1, **options())
+    assert page.text == transcript
+    assert page.attachment.stored_text_state == state
+    assert page.image_description == "A receipt on a wooden table."
+    assert "pg_catalog.substr(a.image_description, 1, 4001)" in api.calls[0][1]
+
+
+@pytest.mark.asyncio
+async def test_oversized_visual_description_is_rejected():
+    api = Gateway([row()+("body", "x"*4001)], text=True)
+    api.columns = ar.METADATA_COLUMNS + ("text_page", "image_description")
+    with pytest.raises(ar.AttachmentReadUnavailable):
+        await ar.OwnerAttachmentReader(api).text_page("alice", 1, **options())
+
+
+@pytest.mark.asyncio
+async def test_real_description_is_owner_scoped_and_not_transcription(database):
+    insert(database)
+    dsn, owners = database
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for owner in owners:
+            conn.execute("UPDATE attachments SET image_description=%s WHERE id=2 AND user_id=%s", (owner+" generated caption", owner))
+    reader = real_reader(database)
+    for owner in owners:
+        page = await reader.text_page(owner, 2, **options())
+        assert page.image_description == owner+" generated caption"
+        assert page.text == "" and page.attachment.stored_text_state == "empty"

@@ -2,14 +2,14 @@
 
 Reference: https://openrouter.ai/docs/api-reference/chat-completion (2026-09-18).
 Request shape qualified against Pi 0.84.4's `openai-completions` client. Local
-function tools and text/reasoning history only: no images, audio, files,
+function tools, text/reasoning history and bounded inline images: no audio, files,
 provider routing, plugins, web search or response formats from the guest.
 """
 from dataclasses import dataclass
 
 from .inference import (_plain_json, _copy, _object, _array, _text, _name,
                         _integer, _boolean, _schema, _reject, MAX_MESSAGES, MAX_TOOLS,
-                        MAX_OUTPUT_TOKENS)
+                        MAX_OUTPUT_TOKENS, ImageBudget)
 from .provider import AnthropicRunService, ProviderProfile
 from .registry import AccessDenied
 
@@ -27,11 +27,19 @@ _REASONING_FIELDS = ('reasoning', 'reasoning_content', 'reasoning_text')
 _DETAIL_TYPES = ('reasoning.text', 'reasoning.summary', 'reasoning.encrypted')
 
 
-def _text_parts(value):
-    """A string, or a list of {"type": "text", "text": ...} parts."""
+def _text_parts(value, images=None):
+    """Text, plus bounded data-URL images only in user messages."""
     if type(value) is str:
         return _text(value)
     for part in _array(value, 2048, nonempty=True):
+        if type(part) is dict and part.get('type') == 'image_url' and images is not None:
+            _object(part, 'type image_url')
+            url = _text(_object(part['image_url'], 'url')['url'], 4 * 1024 * 1024, empty=False)
+            if not url.startswith('data:') or ';base64,' not in url:
+                _reject()
+            media_type, data = url[5:].split(';base64,', 1)
+            images.validate(media_type, data)
+            continue
         _object(part, 'type text', 'cache_control')
         if part['type'] != 'text':
             _reject()
@@ -64,11 +72,11 @@ def _tool_call(call, names):
     _text(function['arguments'])
 
 
-def _message(message, names):
+def _message(message, names, images):
     role = message.get('role') if type(message) is dict else None
     if role in ('system', 'developer', 'user'):
         _object(message, 'role content')
-        _text_parts(message['content'])
+        _text_parts(message['content'], images if role == 'user' else None)
     elif role == 'assistant':
         _object(message, 'role', 'content tool_calls reasoning_details ' + ' '.join(_REASONING_FIELDS))
         if message.get('content') is not None:
@@ -134,8 +142,9 @@ def compile_openrouter_request(body, *, model, max_output_tokens, reasoning_effo
     names = _tools(body.get('tools', []))
     if 'tool_choice' in body:
         _tool_choice(body['tool_choice'], names)
+    images = ImageBudget()
     for message in _array(body['messages'], MAX_MESSAGES, nonempty=True):
-        _message(message, names)
+        _message(message, names, images)
     if 'reasoning_effort' in body and body['reasoning_effort'] not in EFFORTS + ('minimal', 'none'):
         _reject()
     for key in ('temperature', 'top_p'):

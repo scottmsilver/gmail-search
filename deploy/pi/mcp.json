@@ -3,8 +3,7 @@
     "directTools": true,
     "disableProxyTool": true,
     "warnOnLargeDirectTools": false,
-    "outputGuard": true,
-    "scriptMode": true
+    "outputGuard": true
   },
   "mcpServers": {
     "gmail": {

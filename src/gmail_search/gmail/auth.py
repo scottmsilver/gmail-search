@@ -51,10 +51,12 @@ def _broker_bearer() -> Optional[str]:
     return os.environ.get("SILVER_OAUTH_BEARER")
 
 
-def _broker_credentials_for(email: str) -> Optional[Credentials]:
+def _broker_credentials_for(email: str, *, scope: str = _BROKER_SCOPE) -> Optional[Credentials]:
     """Fetch a fresh Gmail access token via the broker's `/token`
     endpoint. Returns None when the broker isn't configured or doesn't
     have tokens for this email yet."""
+    if scope not in ("gmail.readonly", "drive.readonly"):
+        raise ValueError("Unsupported Google read scope")
     base = _broker_url()
     bearer = _broker_bearer()
     if not base or not bearer:
@@ -62,7 +64,7 @@ def _broker_credentials_for(email: str) -> Optional[Credentials]:
     try:
         r = requests.get(
             f"{base.rstrip('/')}/token",
-            params={"email": email, "scope": _BROKER_SCOPE},
+            params={"email": email, "scope": scope},
             headers={"Authorization": f"Bearer {bearer.strip()}"},
             timeout=15,
         )
@@ -74,9 +76,9 @@ def _broker_credentials_for(email: str) -> Optional[Credentials]:
         # fall back to legacy token.json.
         return None
     if r.status_code == 403:
-        raise PermissionError(f"broker says scope {_BROKER_SCOPE!r} not granted for {email}")
+        raise PermissionError(f"broker says scope {scope!r} not granted for {email}")
     if r.status_code != 200:
-        logger.error("broker /token returned %d for %s: %s", r.status_code, email, r.text[:300])
+        logger.error("broker /token returned %d for %s", r.status_code, email)
         return None
     payload = r.json()
     token = payload.get("access_token")
@@ -84,10 +86,12 @@ def _broker_credentials_for(email: str) -> Optional[Credentials]:
         return None
     # Broker returns short-lived access tokens; we don't ask for the
     # refresh token (broker keeps it). Each call fetches fresh.
-    return Credentials(token=token)
+    # The broker validates the named scope before returning 200. Annotate only
+    # that verified grant, rather than every scope the app requested at login.
+    return Credentials(token=token, scopes=["https://www.googleapis.com/auth/" + scope])
 
 
-def get_credentials(data_dir: Path, *, email: Optional[str] = None) -> Credentials:
+def get_credentials(data_dir: Path, *, email: Optional[str] = None, scope: str = _BROKER_SCOPE) -> Credentials:
     """Resolve Google API credentials for `email` via the silver-oauth
     broker — the sole credential store. Fetches a fresh short-lived
     access token per call; the refresh token never leaves the broker.
@@ -114,7 +118,7 @@ def get_credentials(data_dir: Path, *, email: Optional[str] = None) -> Credentia
             "No email to resolve Gmail credentials for — pass --email or set "
             "GMS_BOOTSTRAP_EMAIL. Credentials come from the silver-oauth broker."
         )
-    creds = _broker_credentials_for(email)
+    creds = _broker_credentials_for(email, scope=scope)
     if creds is None:
         raise RuntimeError(
             f"No Gmail credentials for {email} from the broker. Either the broker "

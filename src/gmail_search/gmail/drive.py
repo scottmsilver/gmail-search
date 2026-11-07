@@ -120,7 +120,7 @@ _DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.readonly"
 
 
 def build_drive_service(data_dir: Path) -> Resource:
-    """Build a Drive v3 service using the same token.json as Gmail.
+    """Build a Drive v3 service with an explicit broker-validated Drive grant.
 
     Verifies the credentials carry `drive.readonly` and raises a
     `PermissionError` up-front if not. Without this check, missing
@@ -132,12 +132,12 @@ def build_drive_service(data_dir: Path) -> Resource:
     gracefully so a missing scope doesn't block the rest of the
     pipeline.
     """
-    creds = get_credentials(data_dir)
+    creds = get_credentials(data_dir, scope="drive.readonly")
     granted = set(getattr(creds, "scopes", None) or [])
     if _DRIVE_SCOPE not in granted:
         raise PermissionError(
             f"Stored credentials are missing scope {_DRIVE_SCOPE!r}. "
-            "Delete data/token.json and re-auth to enable Drive features."
+            "Reconnect Google with Drive read access to enable Drive features."
         )
     return build("drive", "v3", credentials=creds)
 

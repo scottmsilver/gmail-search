@@ -7,6 +7,20 @@ from typing import Any
 class ExtractResult:
     text: str | None = None
     images: list[Path] = field(default_factory=list)
+    description: str | None = None
+
+
+def extraction_updates(result: ExtractResult) -> dict[str, str]:
+    """Build persistence values without confusing complete empty OCR with failure."""
+    updates = {}
+    if result.text is not None:
+        updates["extracted_text"] = result.text.replace("\x00", "")
+    if result.description is not None:
+        updates["image_description"] = result.description.replace("\x00", "")
+    if result.images:
+        first = result.images[0]
+        updates["image_path"] = str(first.parent if len(result.images) > 1 else first)
+    return updates
 
 
 # Extension → mime redispatch for misreported `application/octet-stream`.
@@ -67,6 +81,7 @@ def _sniff_mime_from_filename(file_path: Path) -> str | None:
 
 
 def dispatch(mime_type: str, file_path: Path, config: dict[str, Any]) -> ExtractResult | None:
+    mime_type = mime_type.partition(";")[0].strip().lower()
     from gmail_search.extract.archive import extract_zip
     from gmail_search.extract.calendar import extract_calendar
     from gmail_search.extract.image import extract_heic, extract_image

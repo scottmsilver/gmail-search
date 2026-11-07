@@ -113,7 +113,7 @@ def test_extract_pdf_ocr_fallback_enforces_zdr(tmp_path, monkeypatch):
             pass
 
         def json(self):
-            return {"choices": [{"message": {"content": "Scanned Estimate $51,500"}}]}
+            return {"choices": [{"finish_reason": "stop", "message": {"content": "Scanned Estimate $51,500"}}]}
 
     def _fake_post(self, url, *, json=None, headers=None, timeout=None):
         captured_bodies.append(json)
@@ -126,3 +126,77 @@ def test_extract_pdf_ocr_fallback_enforces_zdr(tmp_path, monkeypatch):
     assert len(captured_bodies) == 1
     assert captured_bodies[0]["model"] == "google/gemini-3-flash-preview"
     assert captured_bodies[0]["provider"] == {"zdr": True, "data_collection": "deny"}
+
+
+def test_pdf_ocr_partial_failure_is_not_complete_text(tmp_path, monkeypatch):
+    from PIL import Image
+
+    from gmail_search.extract.pdf import _ocr_pdf_images
+
+    images = []
+    for i in range(2):
+        path = tmp_path / f"page_{i}.png"
+        Image.new("RGB", (8, 8)).save(path)
+        images.append(path)
+
+    def post(self, url, **kwargs):
+        import httpx
+
+        # Reject all responses as truncated; no page is complete.
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "length", "message": {"content": "partial text"}}],
+        })
+
+    monkeypatch.setattr("httpx.Client.post", post)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    assert _ocr_pdf_images(images, {"openrouter_key": "test-key"}) is None
+
+
+def test_pdf_failed_page_render_does_not_persist_partial_ocr(tmp_path, monkeypatch):
+    from gmail_search.extract import pdf
+
+    pdf_path = tmp_path / "two-pages.pdf"
+    doc = fitz.open()
+    doc.new_page()
+    doc.new_page()
+    doc.save(str(pdf_path))
+    doc.close()
+    render = fitz.Page.get_pixmap
+
+    def fail_second_page(page, **kwargs):
+        if page.number == 1:
+            raise RuntimeError("render failed")
+        return render(page, **kwargs)
+
+    monkeypatch.setattr(fitz.Page, "get_pixmap", fail_second_page)
+    monkeypatch.setattr(pdf, "_ocr_pdf_images", lambda *args: "First page only")
+    result = extract_pdf(pdf_path, {})
+    assert len(result.images) == 1
+    assert result.text is None
+
+
+def test_pdf_ocr_discards_completed_page_when_sibling_fails(tmp_path, monkeypatch):
+    import base64
+    from io import BytesIO
+
+    import httpx
+    from PIL import Image
+
+    from gmail_search.extract.pdf import _ocr_pdf_images
+
+    images = []
+    for name, color in (("complete", "black"), ("partial", "white")):
+        path = tmp_path / f"{name}.png"
+        Image.new("RGB", (8, 8), color).save(path)
+        images.append(path)
+
+    def post(self, url, **kwargs):
+        data_url = kwargs["json"]["messages"][0]["content"][1]["image_url"]["url"]
+        with Image.open(BytesIO(base64.b64decode(data_url.split(",", 1)[1]))) as image:
+            complete = image.getpixel((0, 0)) == (0, 0, 0)
+        return httpx.Response(200, request=httpx.Request("POST", url), json={
+            "choices": [{"finish_reason": "stop" if complete else "length", "message": {"content": "page text"}}],
+        })
+
+    monkeypatch.setattr("httpx.Client.post", post)
+    assert _ocr_pdf_images(images, {"openrouter_key": "test-key"}) is None

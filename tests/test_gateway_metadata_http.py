@@ -50,3 +50,19 @@ async def test_metadata_auth_before_bounded_strict_body(tmp_path):
         assert (await client.post('/v1/query-emails', headers=headers, content='x'*40000)).status_code == 413
         assert (await client.post('/v1/query-emails', headers=headers, content='{"limit":1,"limit":2}')).status_code == 400
     assert not gateway.calls
+
+
+@pytest.mark.asyncio
+async def test_metadata_route_accepts_cursor_and_rejects_tampering(tmp_path):
+    from test_gateway_metadata_service import Gateway, row, COLUMNS
+    from gmail_search.gateway.database import QueryResult
+    service, caps, token, api = compose(tmp_path, Gateway([row(thread="a"), row(thread="b")]))
+    app = create_gateway_app(RunQueryService(caps, None), metadata=service)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+        headers = {"authorization": "Bearer "+token.secret}
+        first = await client.post("/v1/query-emails", headers=headers, json={"limit": 1})
+        cursor = first.json()["next_cursor"]
+        api.result = QueryResult(COLUMNS, (row(thread="b"),), True)
+        second = await client.post("/v1/query-emails", headers=headers, json={"cursor": cursor, "limit": 1})
+        assert second.status_code == 200 and second.json()["coverage"]["inventory_complete"]
+        assert (await client.post("/v1/query-emails", headers=headers, json={"cursor": "bad"})).status_code == 400

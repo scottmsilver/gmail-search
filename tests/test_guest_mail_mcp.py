@@ -504,3 +504,13 @@ def test_only_a_server_started_for_a_subagent_is_budgeted():
     assert module._budget_from_argv([]) is None
     with pytest.raises(SystemExit):
         module._budget_from_argv(['--budget=1000'])
+
+
+def test_metadata_inventory_cursor_schema_and_validation():
+    module = load_module()
+    tool = next(tool for tool in module._tool_definitions("mail-read-v2") if tool["name"] == "query_emails_batch")
+    properties = tool["inputSchema"]["properties"]["filters"]["items"]["properties"]
+    assert properties["cursor"]["maxLength"] == 16384
+    assert module._valid_arguments("query_emails_batch", {"filters": [{"cursor": "opaque_cursor", "limit": 100}]})
+    assert not module._valid_arguments("query_emails_batch", {"filters": [{"cursor": 123}]})
+    assert not module._valid_arguments("query_emails_batch", {"filters": [{"cursor": "x"*16385}]})

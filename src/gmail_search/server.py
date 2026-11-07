@@ -2474,26 +2474,35 @@ def create_app(
         conn = get_connection(db_path)
         try:
             row = conn.execute(
-                "SELECT filename, mime_type, extracted_text FROM attachments WHERE id = %s AND user_id = %s",
+                "SELECT filename, mime_type, extracted_text, image_description FROM attachments WHERE id = %s AND user_id = %s",
                 (attachment_id, user_id),
             ).fetchone()
             if row is None:
                 return JSONResponse({"error": "Attachment not found"}, status_code=404)
 
             text = row["extracted_text"] or ""
+            description = row["image_description"]
             # Fallback: if no extracted_text is stored but the file exists
             # on disk, run the extractor on the fly and persist the result.
             # Bounded by a 20s wall-clock budget so a pathological PDF /
             # OCR run can't hang the endpoint. Any failure degrades
             # silently to the legacy empty-text behaviour.
-            if not text.strip():
+            if row["extracted_text"] is None:
                 text = await _extract_attachment_text_on_demand(conn, attachment_id, user_id=user_id) or ""
+                fresh = conn.execute(
+                    "SELECT extracted_text, image_description FROM attachments WHERE id = %s AND user_id = %s",
+                    (attachment_id, user_id),
+                ).fetchone()
+                if fresh is not None:
+                    text = fresh["extracted_text"] or ""
+                    description = fresh["image_description"]
 
             return {
                 "attachment_id": attachment_id,
                 "filename": row["filename"],
                 "mime_type": row["mime_type"],
                 "extracted_text": text,
+                "image_description": description,
             }
         finally:
             conn.close()
@@ -2519,7 +2528,7 @@ def create_app(
                 return None
             if result is None:
                 return None
-            return result.text or None
+            return result.text
 
         try:
             return await asyncio.wait_for(asyncio.to_thread(_run), timeout=20.0)

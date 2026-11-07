@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { writeSync } from 'node:fs';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
-// Versioned host contract implemented by pi-subagents 0.67.0's
+// Versioned host contract implemented by pi-subagents 0.87.0's
 // src/integrations/pi-web-session-liveness.ts. Includes completion batching.
 export const LIVENESS_KEY = '@agegr/pi-web/session-liveness/v1';
 interface Provider { name: string; sessionId: string; sessionFile?: string; isActive(): boolean }

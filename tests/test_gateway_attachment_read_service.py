@@ -436,3 +436,15 @@ async def test_initial_authorization_thread_is_drained_within_service_lifecycle(
         monkeypatch.setattr(loop, "time", clock)
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_generated_description_is_projected_without_becoming_ocr_text(tmp_path):
+    from gmail_search.gateway import attachment_reader as ar
+    api = Gateway([row(text_chars=0)+("", "A blue line chart.")], text=True)
+    api.columns = ar.METADATA_COLUMNS + ("text_page", "image_description")
+    service, _, token, _ = compose(tmp_path, api)
+    result = await service.text_page(token.secret, attachment_id=1)
+    assert result["extracted_text"] == ""
+    assert result["stored_text_state"] == "empty"
+    assert result["image_description"] == "A blue line chart."

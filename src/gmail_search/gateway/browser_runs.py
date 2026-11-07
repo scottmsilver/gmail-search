@@ -247,6 +247,9 @@ class BrowserRuns:
                 completed=False
                 for row in batch:
                     cursor=row['seq'];event=row['event']
+                    if event['type']=='status' and event.get('state')=='runner_followup':
+                        answer=''
+                        reset_answer=False
                     if event['type']=='tool_start' and answer:
                         reset_answer=True
                     if event['type']=='text':

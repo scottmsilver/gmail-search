@@ -139,8 +139,18 @@ def format_message_text(from_addr: str, to_addr: str, date: str, subject: str, b
     return f"From: {from_addr} | To: {to_addr} | Date: {date} | Subject: {subject} | {clean_body}"
 
 
-def format_attachment_text(filename: str, subject: str, extracted_text: str) -> str:
-    return f"Attachment: {filename} | From email: {subject} | {extracted_text}"
+def format_attachment_text(
+    filename: str, subject: str, extracted_text: str | None,
+    image_description: str | None = None,
+) -> str:
+    parts = [f"Attachment: {filename}", f"From email: {subject}"]
+    if extracted_text:
+        parts.append(f"Transcription: {extracted_text}")
+    if image_description:
+        # Retrieval excerpts keep only the beginning; preserve provenance even
+        # when the filename or email subject is long.
+        parts.insert(0, f"Image description (generated): {image_description}")
+    return " | ".join(parts)
 
 
 def embedding_to_blob(vector: list[float]) -> bytes:

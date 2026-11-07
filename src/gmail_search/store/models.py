@@ -36,6 +36,8 @@ class Attachment:
     # Last image-embed failure. Set with embed_status None = a retry is
     # pending; cleared once a pass embeds every image without failing.
     embed_error: str | None = None
+    # Generated visual caption, kept separate from verbatim extracted text.
+    image_description: str | None = None
 
 
 @dataclass
@@ -43,7 +45,7 @@ class EmbeddingRecord:
     id: int | None
     message_id: str
     attachment_id: int | None
-    chunk_type: str  # "message", "attachment_text", "attachment_image"
+    chunk_type: str  # "message", "attachment_text", "attachment_description", "attachment_image"
     chunk_text: str | None
     embedding: bytes  # raw float32 blob
     model: str

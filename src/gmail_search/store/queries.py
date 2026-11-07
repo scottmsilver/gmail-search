@@ -248,8 +248,8 @@ def upsert_attachment(conn, att: Attachment, *, user_id: Optional[str] = None) -
     uid = resolve_write_user_id(conn, user_id=user_id)
     cursor = conn.execute(
         """INSERT INTO attachments (message_id, filename, mime_type, size_bytes,
-           extracted_text, image_path, raw_path, fetch_status, user_id)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+           extracted_text, image_description, image_path, raw_path, fetch_status, user_id)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            ON CONFLICT(user_id, message_id, filename) DO UPDATE SET
              mime_type=excluded.mime_type, size_bytes=excluded.size_bytes,
              raw_path=excluded.raw_path, fetch_status=excluded.fetch_status
@@ -260,6 +260,7 @@ def upsert_attachment(conn, att: Attachment, *, user_id: Optional[str] = None) -
             att.mime_type,
             att.size_bytes,
             att.extracted_text,
+            att.image_description,
             att.image_path,
             att.raw_path,
             att.fetch_status,
@@ -290,6 +291,7 @@ def get_attachments_for_message(conn, message_id: str, *, user_id: Optional[str]
             mime_type=r["mime_type"],
             size_bytes=r["size_bytes"],
             extracted_text=r["extracted_text"],
+            image_description=r.get("image_description"),
             image_path=r["image_path"],
             raw_path=r["raw_path"],
             fetch_status=r["fetch_status"],
@@ -509,7 +511,7 @@ def get_pending_extraction_message_ids(conn, *, user_id: Optional[str] = None) -
 
 
 def extract_attachment_on_demand(conn, attachment_id: int, *, config: dict, user_id: Optional[str] = None):
-    """Run the extractor for a single attachment that has NULL/empty
+    """Run the extractor for a single attachment that has NULL
     `extracted_text`, write the result back to the row, and return the
     fresh `ExtractResult`.
 
@@ -522,14 +524,14 @@ def extract_attachment_on_demand(conn, attachment_id: int, *, config: dict, user
     Fallback for the `/api/attachment/<id>/text` endpoint so freshly
     arrived attachments don't have to wait for the `update --loop`
     daemon's extract pass. The happy path for anything already
-    extracted stays zero-cost — the early return on non-empty
+    extracted stays zero-cost — the early return on non-NULL
     `extracted_text` means we never re-run the extractor for rows the
     daemon has already processed.
     """
     uid = resolve_write_user_id(conn, user_id=user_id)
     from pathlib import Path as _Path
 
-    from gmail_search.extract import dispatch
+    from gmail_search.extract import dispatch, extraction_updates
 
     row = conn.execute(
         "SELECT id, mime_type, extracted_text, image_path, raw_path " "FROM attachments WHERE id = %s AND user_id = %s",
@@ -537,7 +539,7 @@ def extract_attachment_on_demand(conn, attachment_id: int, *, config: dict, user
     ).fetchone()
     if row is None:
         return None
-    if (row["extracted_text"] or "").strip():
+    if row["extracted_text"] is not None:
         return None
     if not row["raw_path"]:
         return None
@@ -550,18 +552,13 @@ def extract_attachment_on_demand(conn, attachment_id: int, *, config: dict, user
     if result is None:
         return None
 
-    updates: dict = {}
-    if result.text:
-        updates["extracted_text"] = result.text
-    if result.images:
-        first = result.images[0]
-        updates["image_path"] = str(first.parent if len(result.images) > 1 else first)
+    updates = extraction_updates(result)
     if not updates:
         return result
 
     set_clause = ", ".join(f"{k} = %s" for k in updates)
     conn.execute(
-        f"UPDATE attachments SET {set_clause} WHERE id = %s AND user_id = %s",
+        f"UPDATE attachments SET {set_clause} WHERE id = %s AND user_id = %s AND extracted_text IS NULL",
         (*updates.values(), attachment_id, uid),
     )
     conn.commit()

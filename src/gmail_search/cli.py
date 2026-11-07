@@ -313,7 +313,7 @@ def extract(ctx, email):
     """
     import os as _os
 
-    from gmail_search.extract import dispatch
+    from gmail_search.extract import dispatch, extraction_updates
     from gmail_search.gmail.drive import (
         build_drive_service,
         drive_id_from_stub_filename,
@@ -406,7 +406,7 @@ def extract(ctx, email):
     except Exception as e:
         click.echo(
             f"Drive service unavailable ({e}); skipping Drive fetches. "
-            "Delete data/token.json and re-run any command to re-auth with drive.readonly."
+            "Reconnect Google with Drive read access if the grant is missing."
         )
 
     # ── 3. Dispatch loop.
@@ -419,7 +419,7 @@ def extract(ctx, email):
         for row in tqdm(rows, desc="Extracting attachments"):
             attachments = get_attachments_for_message(conn, row["id"], user_id=active_user_id)
             for att in attachments:
-                if att.extracted_text or att.image_path:
+                if att.extracted_text is not None or att.image_path:
                     continue
 
                 # Drive stub path: no raw_path, vnd.google-apps.* mime.
@@ -459,11 +459,7 @@ def extract(ctx, email):
                 if result is None:
                     continue
 
-                updates = {}
-                if result.text:
-                    updates["extracted_text"] = result.text
-                if result.images:
-                    updates["image_path"] = str(result.images[0].parent if len(result.images) > 1 else result.images[0])
+                updates = extraction_updates(result)
 
                 if updates:
                     set_clause = ", ".join(f"{k} = %s" for k in updates)
@@ -774,7 +770,7 @@ def _extract_pending_attachments(conn, att_config: dict, *, user_id: str | None 
     the ordering guarantee (fresh < 24h first, then date DESC) lives
     next to the query that enforces it (`get_pending_extraction_message_ids`).
     """
-    from gmail_search.extract import dispatch
+    from gmail_search.extract import dispatch, extraction_updates
     from gmail_search.store.queries import get_attachments_for_message, get_pending_extraction_message_ids
 
     user_id = resolve_write_user_id(conn, user_id=user_id)
@@ -782,7 +778,7 @@ def _extract_pending_attachments(conn, att_config: dict, *, user_id: str | None 
     extracted = 0
     for message_id in message_ids:
         for att in get_attachments_for_message(conn, message_id, user_id=user_id):
-            if att.extracted_text or att.image_path:
+            if att.extracted_text is not None or att.image_path:
                 continue
             if not att.raw_path or not Path(att.raw_path).exists():
                 continue
@@ -793,15 +789,7 @@ def _extract_pending_attachments(conn, att_config: dict, *, user_id: str | None 
                 continue
             if result is None:
                 continue
-            updates: dict = {}
-            if result.text:
-                # PG TEXT columns reject NUL bytes — some PDFs / docs
-                # extract control bytes that would otherwise crash the
-                # whole cycle on UPDATE. Strip them so one bad PDF
-                # doesn't take down the daemon.
-                updates["extracted_text"] = result.text.replace("\x00", "")
-            if result.images:
-                updates["image_path"] = str(result.images[0].parent if len(result.images) > 1 else result.images[0])
+            updates = extraction_updates(result)
             if updates:
                 set_clause = ", ".join(f"{k} = %s" for k in updates)
                 conn.execute(
@@ -1250,7 +1238,7 @@ def watch(ctx, interval, budget, max_cycles, email):
     import time as _time
 
     from gmail_search.embed.pipeline import run_embedding_pipeline
-    from gmail_search.extract import dispatch
+    from gmail_search.extract import dispatch, extraction_updates
     from gmail_search.gmail.auth import build_gmail_service
     from gmail_search.gmail.client import sync_new_messages
     from gmail_search.store.db import JobProgress
@@ -1357,7 +1345,7 @@ def watch(ctx, interval, budget, max_cycles, email):
                     for row in rows:
                         attachments = get_attachments_for_message(conn, row["id"], user_id=active_user_id)
                         for att in attachments:
-                            if att.extracted_text or att.image_path or not att.raw_path:
+                            if att.extracted_text is not None or att.image_path or not att.raw_path:
                                 continue
                             if not Path(att.raw_path).exists():
                                 continue
@@ -1367,16 +1355,7 @@ def watch(ctx, interval, budget, max_cycles, email):
                                 continue
                             if result is None:
                                 continue
-                            updates = {}
-                            if result.text:
-                                # Strip NUL bytes — PG TEXT can't store
-                                # them and one bad PDF would otherwise
-                                # crash the whole watch cycle.
-                                updates["extracted_text"] = result.text.replace("\x00", "")
-                            if result.images:
-                                updates["image_path"] = str(
-                                    result.images[0].parent if len(result.images) > 1 else result.images[0]
-                                )
+                            updates = extraction_updates(result)
                             if updates:
                                 set_clause = ", ".join(f"{k} = %s" for k in updates)
                                 conn.execute(
@@ -2251,6 +2230,34 @@ def summarize(ctx, concurrency, batch_size, limit, loop, loop_batch, loop_sleep,
                 chunk = min(1.0, loop_sleep - slept)
                 time.sleep(chunk)
                 slept += 1
+
+
+@main.command("ocr-images", help="Backfill missing image transcription and description for one Gmail account")
+@click.option("--email", envvar="GMS_BOOTSTRAP_EMAIL", required=True, help="Gmail account to process (or GMS_BOOTSTRAP_EMAIL)")
+@click.option("--attachment-id", "attachment_ids", multiple=True, type=click.IntRange(min=1), help="Only process this attachment ID; repeatable")
+@click.option("--limit", type=click.IntRange(1, 1000), default=100, show_default=True, help="Maximum images in this pass")
+@click.option("--before-id", type=click.IntRange(min=1), default=None, help="Resume with IDs below this cursor, newest IDs first")
+@click.option("--dry-run", is_flag=True, help="Count selected images without OCR requests or writes")
+@common_options
+@click.pass_context
+def ocr_images(ctx, email, attachment_ids, limit, before_id, dry_run):
+    from gmail_search.auth.session import normalize_email
+    from gmail_search.auth.write_user import get_user_id_by_email
+    from gmail_search.ocr_images import backfill_image_ocr
+
+    email = normalize_email(email)
+    with get_connection(ctx.obj["db_path"]) as conn:
+        user_id = get_user_id_by_email(conn, email)
+    if user_id is None:
+        raise click.ClickException(f"No registered Gmail account found for {email}")
+    result = backfill_image_ocr(
+        ctx.obj["db_path"], ctx.obj["config"].get("attachments", {}), user_id=user_id,
+        attachment_ids=attachment_ids, limit=limit, before_id=before_id, dry_run=dry_run,
+    )
+    prefix = "Dry run" if dry_run else "Image OCR"
+    counts = " ".join(f"{key}={result[key]}" for key in ("selected", "success", "empty", "failed", "skipped"))
+    selected_ids = ",".join(str(value) for value in result["attachment_ids"]) or "none"
+    click.echo(f"{prefix} for {email}: {counts} attachment_ids={selected_ids} next_before_id={result['next_before_id']}")
 
 
 @main.command(help="Crawl URLs linked in emails and store the page text as attachments.extracted_text")

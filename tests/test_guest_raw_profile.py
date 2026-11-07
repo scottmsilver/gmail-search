@@ -26,7 +26,7 @@ def test_explicit_v3_config_and_bootstrap_preserve_older_profiles():
     parsed=config.parse_tool_config(V3)
     assert parsed.profile=='mail-raw-mcp-v3' and parsed.version==3
     # v3 adds `judge` (typed Jev judgments); v1/v2 keep their tool sets.
-    assert parsed.tool_names==config.parse_tool_config(V2).tool_names+('judge',) and len(parsed.tool_names)==9
+    assert parsed.tool_names==config.parse_tool_config(V2).tool_names+('judge','read_linked_document_batch') and len(parsed.tool_names)==10
     assert config.persisted_payload(parsed)==V3
     value={**V3,'runtime':'claude'}; raw=json.dumps(value).encode(); packet=len(raw).to_bytes(4,'big')+raw
     assert bootstrap.read_config(io.BytesIO(packet).read,expected_profile='mail-raw-mcp-v3')==value
@@ -132,7 +132,7 @@ async def test_raw_union_and_mcp_output_are_profile_specific(setup):
     messages=[]; server=mcp.GuestMailMCP(lambda:core,messages.append);server._ready=True
     await server.receive({'jsonrpc':'2.0','id':1,'method':'tools/list'})
     tools=messages[-1]['result']['tools']
-    assert len(tools)==9 and {t['name'] for t in tools}==set(core.tool_names)
+    assert len(tools)==10 and {t['name'] for t in tools}==set(core.tool_names)
     attachment=next(t for t in tools if t['name']=='get_attachment_batch')
     variants=attachment['inputSchema']['properties']['items']['items']['oneOf']
     assert next(v for v in variants if v['properties']['mode'].get('const')=='raw')['additionalProperties'] is False
@@ -255,7 +255,7 @@ async def test_missing_core_lifetime_api_is_not_silently_skipped():
 
 @pytest.mark.asyncio
 async def test_mixed_batch_does_not_publish_raw_paths_after_json_cleanup_expires(setup):
-    core=module('guest_mail_tools').GuestMailTools(setup[4],V3,timeout_seconds=.1)
+    core=module('guest_mail_tools').GuestMailTools(setup[4],V3,timeout_seconds=.1,batch_timeout_seconds=.1)
     closing=asyncio.Event();release=asyncio.Event()
     async def request(*args,**kwargs):
         try:await asyncio.Event().wait()
@@ -269,8 +269,32 @@ async def test_mixed_batch_does_not_publish_raw_paths_after_json_cleanup_expires
     assert core._raw_downloader.usage['files']==1
     release.set();result=await call
     assert 'error' in result and 'relative_path' not in json.dumps(result)
+    assert result['coverage']['reason']=='batch_timeout' and result['coverage']['retryable'] is False
     # Fully verified files whose outer publication was lost stay charged.
     assert core._raw_downloader.usage['files']==1
+    await core.aclose()
+
+
+@pytest.mark.asyncio
+async def test_raw_timeout_is_not_replayed_and_retains_successful_json_sibling(setup,monkeypatch):
+    core=module('guest_mail_tools').GuestMailTools(setup[4],V3)
+    calls=[]
+    class Downloader:
+        async def download_many(self,ids,*,deadline):
+            calls.append(ids)
+            assert 29 < deadline-asyncio.get_running_loop().time() <= 30
+            raise TimeoutError()
+    monkeypatch.setattr(core,'_get_raw_downloader',lambda:Downloader())
+    async def request(*args,**kwargs):return {'attachment_id':2,'extracted_text':'retained'}
+    monkeypatch.setattr(core,'_request',request)
+    result=await core.dispatch('get_attachment_batch',{'items':[
+        {'attachment_id':1,'mode':'raw'},{'attachment_id':2,'mode':'text'}]})
+    raw,regular=(value['result'] for value in result['results'])
+    assert raw['coverage']['reason']=='raw_transfer_timeout'
+    assert raw['coverage']['request_started'] is None
+    assert raw['coverage']['retryable'] is False
+    assert regular=={'attachment_id':2,'extracted_text':'retained'}
+    assert calls==[(1,)] and core._slots._value==2
     await core.aclose()
 
 

@@ -35,7 +35,9 @@ def search_database(request):
     try:
         with psycopg.connect(target,autocommit=True) as conn:
             root = Path(__file__).parents[1]
-            conn.execute((root/'src/gmail_search/store/pg_schema.sql').read_text())
+            # The migration's accepted source contract predates image captions.
+            # Keep that input frozen, then apply current additive runtime DDL.
+            conn.execute((root/'tests/fixtures/legacy_numeric_owner_schema.sql').read_text())
             # These revocations affect only this new synthetic database. The
             # provisioner must refuse unsafe ambient grants, not repair globals.
             conn.execute(sql.SQL('REVOKE TEMP ON DATABASE {} FROM PUBLIC').format(sql.Identifier(name)))
@@ -50,6 +52,7 @@ def search_database(request):
             spec = importlib.util.spec_from_file_location('search_fixture_migration',root/'deploy/public/migrate_owner_partitions.py')
             module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
             module.migrate_owner_partitions(conn,owner_id=owners[0])
+            conn.execute((root/'src/gmail_search/store/pg_schema.sql').read_text())
             from gmail_search.gateway.partitions import provision_owner_partitions
             provision_owner_partitions(conn,owners[1])
             for index,owner in enumerate(owners):

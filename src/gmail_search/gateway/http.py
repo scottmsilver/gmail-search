@@ -16,7 +16,7 @@ from .analytics import QueryRejected, TextScanRejected
 from .service import RunQueryService
 
 timing_logger = logging.getLogger('gmail_search.gateway.timing')
-# Calls at or above this are logged as warnings (the tool deadline is 5 s).
+# Calls at or above this are logged as warnings (the tool deadline is 9 s).
 SLOW_CALL_MS = 2000
 
 _HEADERS = {'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'}
@@ -77,7 +77,7 @@ def _log_timing(request, response, started):
     log('gateway %s %s %d %.0fms', request.method, request.url.path, response.status_code, elapsed_ms)
 
 
-def create_gateway_app(service: RunQueryService, *, artifacts=None, retrieval=None, search=None, facts=None, metadata=None, attachment_reads=None, raw_attachments=None, attachments=None, anthropic=None, gemini=None, openrouter=None, events=None, judge=None, on_refused=None) -> FastAPI:
+def create_gateway_app(service: RunQueryService, *, artifacts=None, retrieval=None, search=None, facts=None, metadata=None, linked_documents=None, attachment_reads=None, raw_attachments=None, attachments=None, anthropic=None, gemini=None, openrouter=None, events=None, judge=None, on_refused=None) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.middleware('http')
@@ -112,13 +112,15 @@ def create_gateway_app(service: RunQueryService, *, artifacts=None, retrieval=No
         await service._authorize(token, 'query')
         text = await _body(request)
         from .retrieval_http import run_while_connected
+        from .tool_deadline import publication_deadline
         async def execute():
             result = await service.query(token, text)
             # Decimal strings preserve aggregate precision across JSON clients.
             rows = [[str(value) if isinstance(value, Decimal) else value for value in row] for row in result.rows]
             return {'columns': result.columns, 'rows': rows, 'complete': result.complete, 'scope': 'query_result'}
         return await run_while_connected(request, execute(),
-                                         before_publish=lambda: service._authorize(token, 'query'))
+                                         before_publish=lambda: service._authorize(token, 'query'),
+                                         publication_deadline=publication_deadline())
 
     if artifacts is not None:
         from .artifact_http import add_artifact_routes
@@ -142,6 +144,10 @@ def create_gateway_app(service: RunQueryService, *, artifacts=None, retrieval=No
     if metadata is not None:
         from .metadata_http import add_metadata_routes
         add_metadata_routes(app, metadata, _token, _json_body)
+
+    if linked_documents is not None:
+        from .linked_document_http import add_linked_document_routes
+        add_linked_document_routes(app, linked_documents, _token, _json_body)
 
     if attachment_reads is not None:
         from .attachment_read_http import add_attachment_read_routes

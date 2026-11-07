@@ -27,7 +27,9 @@ def full_schema():
         admin.execute(sql.SQL('CREATE DATABASE {} TEMPLATE template0').format(sql.Identifier(name)))
     try:
         with psycopg.connect(make_conninfo(dsn,dbname=name),autocommit=True) as conn:
-            conn.execute((ROOT/'src/gmail_search/store/pg_schema.sql').read_text())
+            # Historical migration input remains fixed; the test reapplies the
+            # current canonical schema after migration, including new columns.
+            conn.execute((ROOT/'tests/fixtures/legacy_numeric_owner_schema.sql').read_text())
             conn.execute("INSERT INTO users(id,email) VALUES('alice','alice@example.test'),('bob','bob@example.test')")
             conn.execute("INSERT INTO messages(id,user_id,thread_id,from_addr,to_addr,date,subject,body_text) VALUES('same','alice','thread','sender','recipient','2026-01-01','needle','alpha')")
             conn.execute("INSERT INTO attachments(user_id,message_id,filename,mime_type,extracted_text) VALUES('alice','same','file','text/plain','alpha')")

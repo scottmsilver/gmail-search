@@ -36,7 +36,7 @@ def derived_db(monkeypatch):
             body_html text DEFAULT '', history_id bigint DEFAULT 0, raw_json text DEFAULT '{}', labels text DEFAULT '[]', date text DEFAULT '2026-01-01',
             PRIMARY KEY(user_id,id));
             CREATE TABLE attachments (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-            user_id text, message_id text, filename text, extracted_text text,
+            user_id text, message_id text, filename text, extracted_text text, image_description text,
             image_path text, embed_status text, mime_type text DEFAULT 'text/plain', fetch_status text DEFAULT 'ok', size_bytes bigint DEFAULT 1,
             raw_path text, embed_attempts integer DEFAULT 0, embed_error text, embed_last_attempt_at timestamptz);
             CREATE TABLE message_summaries (user_id text, message_id text, summary text, model text,

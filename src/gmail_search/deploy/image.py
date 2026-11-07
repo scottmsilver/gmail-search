@@ -1,7 +1,7 @@
 """The worker image, rebuilt reproducibly from repo inputs.
 
 Inputs: the runtime trees fingerprinted in
-deploy/public/worker/pi-mcp-runtime-inputs.json (node `bin/`, `lib/`, and the
+deploy/public/worker/pi-1.5-runtime-inputs.json (node `bin/`, `lib/`, and the
 locked Pi packages), cached once under `image_inputs_cache/<manifest digest>/`
 and re-verified against the manifest on every build; plus the committed guest
 files (the list in prepare-full-agent-runtime.sh) and workflow agents. The jiti
@@ -22,7 +22,7 @@ import shutil
 
 WORKER = Path('deploy/public/worker')
 PREPARE = WORKER / 'prepare-full-agent-runtime.sh'
-MANIFEST = WORKER / 'pi-mcp-runtime-inputs.json'
+MANIFEST = WORKER / 'pi-1.5-runtime-inputs.json'
 PIN_FILES = (WORKER / 'firecracker_backend.py', Path('tests/test_production_worker_profile.py'),
              WORKER / 'production/README.md')
 PIN = re.compile(r"AGENT_FULL_PIN = '([0-9a-f]{64})'")
@@ -83,6 +83,9 @@ def verify_inputs(repo: Path, root: Path) -> None:
     trees = json.loads((repo / MANIFEST).read_text())['trees']
     found = _verifier(repo).fingerprints(root, root / 'pi-pkgs', trusted=False)
     bad = sorted(name for name in trees if found.get(name) != trees[name])
+    for name in ('package.json', 'package-lock.json'):
+        if (root / 'pi-pkgs' / name).read_bytes() != (repo / 'deploy/pi/pi-pkgs' / name).read_bytes():
+            bad.append(f'pi-pkgs/{name} differs from reviewed lock')
     if bad:
         raise ImageError(f'image inputs at {root} do not match {MANIFEST}: {", ".join(bad)}')
 

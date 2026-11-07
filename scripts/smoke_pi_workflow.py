@@ -84,7 +84,19 @@ class FakeServices:
                 self.json(200, {})
 
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
+                if self.headers.get('Transfer-Encoding', '').lower() == 'chunked':
+                    parts = []
+                    while True:
+                        size = int(self.rfile.readline().split(b';', 1)[0].strip(), 16)
+                        if size == 0:
+                            self.rfile.readline()
+                            break
+                        parts.append(self.rfile.read(size))
+                        self.rfile.read(2)
+                    raw = b''.join(parts)
+                else:
+                    raw = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+                body = json.loads(raw)
                 if self.path == '/v1/chat/completions':
                     if self.headers.get('Authorization') != 'Bearer smoke-only-dummy-key':
                         self.json(401, {'error': 'Expected dummy model credential'})
@@ -124,7 +136,7 @@ class FakeServices:
                 if method == 'initialize':
                     result = {'protocolVersion': body['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'synthetic-gmail', 'version': '1'}}
                 elif method == 'tools/list':
-                    result = {'tools': [{'name': name, 'description': 'Synthetic Gmail smoke fixture', 'inputSchema': {'type': 'object', 'properties': {}}} for name in RAW_TOOLS]}
+                    result = {'tools': getattr(services, 'tool_definitions', None) or [{'name': name, 'description': 'Synthetic Gmail smoke fixture', 'inputSchema': {'type': 'object', 'properties': {}}} for name in RAW_TOOLS]}
                 elif method == 'tools/call':
                     services.gmail_calls.append({'name': body['params']['name'], 'authorized': True})
                     result = {'content': [{'type': 'text', 'text': 'SMOKE_SOURCE_1: synthetic schema evidence'}]}
@@ -160,7 +172,7 @@ async def smoke(image, timeout, *, cancel=False):
             models = scratch / 'models.json'
             models.write_text(json.dumps({'providers': {'openrouter': {'baseUrl': url + '/v1', 'api': 'openai-completions', 'apiKey': 'smoke-only-dummy-key', 'models': [{'id': MODEL, 'name': 'Synthetic Spark', 'reasoning': False, 'input': ['text'], 'contextWindow': 100000, 'maxTokens': 2048, 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}]}}}))
             mcp = scratch / 'mcp.json'
-            mcp.write_text(json.dumps({'settings': {'directTools': True, 'disableProxyTool': True, 'scriptMode': True}, 'mcpServers': {'gmail': {'url': url + '/mcp', 'auth': 'bearer', 'bearerToken': TOKEN, 'lifecycle': 'eager', 'directTools': True}}}))
+            mcp.write_text(json.dumps({'settings': {'directTools': True, 'disableProxyTool': True}, 'mcpServers': {'gmail': {'url': url + '/mcp', 'auth': 'bearer', 'bearerToken': TOKEN, 'lifecycle': 'eager', 'directTools': True}}}))
             files = prepare_workflow(scratch / 'workspaces', 'eval-smoke', 'smoke-turn', models_path=models, mcp_path=mcp, timeout=timeout)
             subprocess.run(['docker', 'run', '-d', '--rm', '--name', name, '--add-host', 'host.docker.internal:host-gateway',
                             '--mount', f'type=bind,src={scratch / "workspaces"},dst=/workspaces',
@@ -169,7 +181,7 @@ async def smoke(image, timeout, *, cancel=False):
             for key, value in files.env.items():
                 argv += ['-e', f'{key}={value}']
             argv += [name, 'pi', '--mode', 'rpc', '--provider', 'openrouter', '--model', MODEL, '--thinking', 'off',
-                     '--session', '/sessions/smoke.jsonl', '--no-extensions', '-e', '/opt/pi-workflow/index.ts', '--no-skills']
+                     '--session', '/sessions/smoke.jsonl', '--no-mcp', '--offline', '--no-extensions', '-e', '/opt/pi-workflow/index.ts', '--no-skills']
             client = await PiRpcClient.spawn(argv)
             observed = []
             async def capture(kind, payload):

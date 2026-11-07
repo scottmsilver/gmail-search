@@ -108,7 +108,7 @@ def test_fixed_argv_and_capability_redaction():
     assert '--mode' in argv and argv[argv.index('--mode')+1]=='rpc'
     assert envelope()['prompt'] not in argv
     names=set(argv[argv.index('--tools')+1].split(','))
-    assert len(names)==16 and 'mail_judge' in names and 'subagent' not in names
+    assert len(names)==17 and {'mail_judge','mail_read_linked_document_batch'}<=names and 'subagent' not in names
     assert {'bash','read','edit','write','grep','find','ls'}<=names
     event=runner.normalize({'type':'tool_execution_start','toolName':'bash','args':{'x':'5'*64}},['5'*64])
     assert '5'*64 not in json.dumps(event)
@@ -172,10 +172,11 @@ def test_prepare_pins_configuration_and_keeps_caps_out_of_model_file(tmp_path,mo
     persisted=json.loads((tmp_path/'run/capabilities.json').read_text())
     assert persisted==envelope()['tool_config']
     models=(tmp_path/'run/home/pi/models.json').read_text()
+    assert json.loads(models)['providers']['gateway']['models'][0]['input'] == ['text', 'image']
     assert envelope()['inference_capability'] not in models
     assert env['ANTHROPIC_API_KEY']==envelope()['inference_capability']
     assert envelope()['events_capability'] not in json.dumps(env)
-    assert len(env['MCP_DIRECT_TOOLS'].split(','))==9 and 'mail/judge' in env['MCP_DIRECT_TOOLS']
+    assert len(env['MCP_DIRECT_TOOLS'].split(','))==10 and 'mail/read_linked_document_batch' in env['MCP_DIRECT_TOOLS']
     with pytest.raises(FileExistsError):runner.prepare(envelope())
 
 
@@ -435,10 +436,15 @@ print(json.dumps({'type':'agent_end'}),flush=True)
     await runner.drive(proc,'Summarize Nubank',emit,deadline=asyncio.get_running_loop().time()+5)
     texts=[e['text'] for e in events if e['type']=='text']
     assert texts==['Should I read the thread?','Read the thread: final answer [ref:t1]']
+    boundaries=[index for index,event in enumerate(events) if event=={'type':'status','state':'runner_followup'}]
+    assert len(boundaries)==1
+    boundary=boundaries[0]
+    assert events[boundary-1]['type']=='text'
+    assert events[boundary+1]['type']=='tool_result'
 
 
 @pytest.mark.asyncio
-async def test_end_of_turn_judge_rejection_triggers_at_most_one_followup():
+async def test_end_of_turn_judge_rejection_triggers_at_most_one_followup(monkeypatch):
     runner=module('guest_agent_pi')
     code='''import sys,json
 sys.stdin.readline()
@@ -456,8 +462,18 @@ print(json.dumps({'type':'agent_end'}),flush=True)
         calls.append((tools,draft))
         return False
     events=[]
-    async def emit(event):events.append(event)
+    prompts=[]
+    original_write=proc.stdin.write
+    def write(data):
+        prompts.append(json.loads(data))
+        original_write(data)
+    monkeypatch.setattr(proc.stdin,'write',write)
+    async def emit(event):
+        if event=={'type':'status','state':'runner_followup'}:
+            assert len(prompts)==1, 'the boundary must precede sending the next prompt'
+        events.append(event)
     await runner.drive(proc,'Run a few searches',emit,deadline=asyncio.get_running_loop().time()+5,judge=judge)
     assert len(calls)==1
     assert [e['text'] for e in events if e['type']=='text']==['Want me to search?','Completed after nudge']
+    assert [event for event in events if event['type']=='status']==[{'type':'status','state':'runner_followup'}]
 

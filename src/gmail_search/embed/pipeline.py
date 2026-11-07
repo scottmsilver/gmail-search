@@ -240,8 +240,10 @@ def run_embedding_pipeline(
     # page must not hide a sibling page that hit a 503.
     _att_lim = " LIMIT %s" if limit is not None else ""
     _att_where = (
-        "((a.extracted_text IS NOT NULL AND NOT EXISTS (SELECT 1 FROM embeddings e "
+        "((a.extracted_text IS NOT NULL AND a.extracted_text <> '' AND NOT EXISTS (SELECT 1 FROM embeddings e "
         "WHERE e.attachment_id = a.id AND e.user_id = a.user_id AND e.chunk_type = 'attachment_text' AND e.model = %s)) "
+        "OR (a.image_description IS NOT NULL AND a.image_description <> '' AND NOT EXISTS (SELECT 1 FROM embeddings e "
+        "WHERE e.attachment_id = a.id AND e.user_id = a.user_id AND e.chunk_type = 'attachment_description' AND e.model = %s)) "
         "OR (a.image_path IS NOT NULL AND a.embed_status IS DISTINCT FROM %s "
         "AND (a.embed_error IS NOT NULL OR NOT EXISTS (SELECT 1 FROM embeddings e "
         "WHERE e.attachment_id = a.id AND e.user_id = a.user_id AND e.chunk_type LIKE 'attachment_image%%' AND e.model = %s))))"
@@ -249,7 +251,7 @@ def run_embedding_pipeline(
     _scope_sql, _scope_params = "m.user_id = %s AND ", (user_id,)
     _p = (
         _scope_params
-        + (model, EMBED_STATUS_FAILED_PERMANENT, model)
+        + (model, model, EMBED_STATUS_FAILED_PERMANENT, model)
         + ((limit,) if limit is not None else ())
     )
     all_messages = conn.execute(
@@ -265,9 +267,14 @@ def run_embedding_pipeline(
         attachments = get_attachments_for_message(conn, msg_id, user_id=user_id)
 
         for att in attachments:
-            if att.extracted_text and not embedding_exists(
-                conn, msg_id, att.id, "attachment_text", model, user_id=user_id
+            for chunk_type, transcript, description in (
+                ("attachment_text", att.extracted_text, None),
+                ("attachment_description", None, att.image_description),
             ):
+                if not (transcript or description) or embedding_exists(
+                    conn, msg_id, att.id, chunk_type, model, user_id=user_id
+                ):
+                    continue
                 ok, spent, remaining = check_budget(conn, max_budget, user_id=user_id)
                 if not ok:
                     logger.warning("Budget limit reached. Stopping.")
@@ -275,7 +282,7 @@ def run_embedding_pipeline(
                     return total_embedded
 
                 text = format_attachment_text(
-                    att.filename, msg_subject, att.extracted_text
+                    att.filename, msg_subject, transcript, description
                 )
                 text = truncate_to_token_limit(text, MAX_INPUT_TOKENS)
                 vector = _retry_api_call(embedder.embed_texts_batch, [text])[0]
@@ -299,7 +306,7 @@ def run_embedding_pipeline(
                         id=None,
                         message_id=msg_id,
                         attachment_id=att.id,
-                        chunk_type="attachment_text",
+                        chunk_type=chunk_type,
                         chunk_text=text[:500],
                         embedding=embedding_to_blob(vector),
                         model=model,

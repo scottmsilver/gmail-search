@@ -16,7 +16,7 @@ RAW_PROFILE='mail-raw-mcp-v3'
 LEGACY_TOOLS=('describe_schema','sql_query_batch','get_thread_batch','publish_artifact_batch')
 READ_TOOLS=LEGACY_TOOLS+('search_emails_batch','find_facts','query_emails_batch','get_attachment_batch')
 # v3 adds `judge`: typed Jev judgments the agent asks instead of guessing.
-RAW_TOOLS=READ_TOOLS+('judge',)
+RAW_TOOLS=READ_TOOLS+('judge','read_linked_document_batch')
 _TOKEN=re.compile(r'[a-f0-9]{64}\Z',re.ASCII)
 
 

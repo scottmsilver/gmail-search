@@ -140,11 +140,9 @@ alongside pi's own `read`/`bash`/`edit`/`write`. The proxy `mcp` tool
 is hidden (`disableProxyTool: true`); it isn't needed once every tool
 is registered directly.
 
-`scriptMode: true` also registers the adapter's `mcpScript` tool, which
-runs short JavaScript that calls one or more MCP tools in a loop and
-returns a single combined result — useful when a turn needs to fan out
-over many rows or chain several tool calls without paying context for
-each intermediate result.
+The pinned adapter uses direct tools. Its former `mcpScript` tool and
+`scriptMode` setting were removed upstream; native PI codemode is separate.
+See [the PI 1.5 upgrade notes](PI_1_5_UPGRADE.md) for qualification and builds.
 
 **Output guard.** Oversized tool results are capped at 50 KiB / 2,000
 lines of inline text (`settings.outputGuard`, adapter default). A call
@@ -211,9 +209,9 @@ workflow toolkit, rebuild the Pi image from this directory and set
 select either profile per run without changing that service default. Existing
 sessions should start a fresh conversation when switching profiles.
 
-The workflow profile adds pinned `pi-subagents` (0.67.0), a persistent `todo`
+The workflow profile adds pinned `pi-subagents` (0.87.0), a persistent `todo`
 tool, and skills for source verification, conflicting facts, and timelines.
-The model chooses direct Gmail tools, `mcpScript`, tasks, or delegation; no
+The model chooses direct Gmail tools, tasks, or delegation; no
 question has a prescribed pipeline. The `mail-researcher` and `mail-verifier`
 children inherit the parent's model and receive the session-bound Gmail token.
 They have read-only Gmail tools. Delegation is bounded to three concurrent

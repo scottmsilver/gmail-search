@@ -95,12 +95,16 @@ def test_attachment_crud(db_backend):
         filename="doc.pdf",
         mime_type="application/pdf",
         size_bytes=1024,
+        extracted_text="TOTAL $42",
+        image_description="A receipt on a wooden table.",
     )
     att_id = upsert_attachment(conn, att)
     assert att_id is not None
     atts = get_attachments_for_message(conn, "msg1")
     assert len(atts) == 1
     assert atts[0].filename == "doc.pdf"
+    assert atts[0].extracted_text == "TOTAL $42"
+    assert atts[0].image_description == "A receipt on a wooden table."
     conn.close()
 
 

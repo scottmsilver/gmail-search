@@ -114,8 +114,8 @@ def test_existing_owner_checkpoint_is_seeded_without_foreign_history(mailbox, tm
 
 
 def test_cli_extraction_dispatches_only_selected_owner(mailbox, tmp_path, monkeypatch):
-    from types import SimpleNamespace
     from gmail_search.cli import _extract_pending_attachments
+    from gmail_search.extract import ExtractResult
     from gmail_search.store.models import Attachment
     conn, (alice, bob) = mailbox
     for owner in (alice, bob):
@@ -123,7 +123,7 @@ def test_cli_extraction_dispatches_only_selected_owner(mailbox, tmp_path, monkey
         raw = tmp_path / owner
         raw.write_text(owner)
         queries.upsert_attachment(conn, Attachment(None, 'collision', 'doc', 'text/plain', 1, raw_path=str(raw)), user_id=owner)
-    monkeypatch.setattr('gmail_search.extract.dispatch', lambda mime, path, config: SimpleNamespace(text=path.read_text(), images=[]))
+    monkeypatch.setattr('gmail_search.extract.dispatch', lambda mime, path, config: ExtractResult(text=path.read_text()))
     assert _extract_pending_attachments(conn, {}, user_id=bob) == 1
     rows = {r['user_id']: r['extracted_text'] for r in conn.execute('SELECT user_id, extracted_text FROM attachments')}
     assert rows == {alice: None, bob: bob}

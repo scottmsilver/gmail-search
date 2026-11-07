@@ -24,9 +24,18 @@ from urllib.parse import quote
 from guest_tool_config import LEGACY_PROFILE, RAW_PROFILE, ConfigError, parse_tool_config
 
 MAX_BATCH_ITEMS = 20
-# Every mail-tool call must finish fast; matches the gateway's tool deadline.
-TOOL_TIMEOUT_SECONDS = 5
+# Queueing shares a bounded batch budget; each admitted JSON request gets its
+# own execution budget, longer than the gateway's 9s + 0.5s publication bound.
+# Raw attachment transfers retain their separate, no-replay 30s batch budget.
+TOOL_TIMEOUT_SECONDS = 10
+BATCH_TIMEOUT_SECONDS = 30
+_READ_ONLY_TOOLS = frozenset({'describe_schema', 'sql_query_batch', 'get_thread_batch',
+    'search_emails_batch', 'find_facts', 'query_emails_batch', 'get_attachment_batch', 'read_linked_document_batch'})
 MAX_EXACT_INTEGER = 9007199254740991
+MAX_LINKED_DOCUMENT_OFFSET = 200000
+_DOCUMENT_REASONS = frozenset(('not_configured','drive_permission_missing','account_mismatch',
+    'not_connected','not_found','unsupported_document','not_linked_document',
+    'provider_error','source_access_denied','response_too_large','busy'))
 MAX_ARGUMENT_BYTES = 256 * 1024
 MAX_RESPONSE_BYTES = 4 * 1024**2
 MAX_BATCH_RESPONSE_BYTES = 8 * 1024**2
@@ -39,6 +48,18 @@ _MIME = re.compile(r'[A-Za-z0-9!#$&^_.+-]+/[A-Za-z0-9!#$&^_.+-]+\Z', re.ASCII)
 
 class ToolError(ValueError):
     """Only fixed, non-sensitive messages are permitted here."""
+
+
+class GatewayError(ToolError):
+    def __init__(self, message, status, *, reason=None):
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+
+
+def _failure(message, *, reason, started, retryable=False):
+    return {'error': message, 'coverage': {'complete': False, 'reason': reason,
+        'request_started': started, 'retryable': retryable}}
 
 
 def _object(pairs):
@@ -75,6 +96,15 @@ def _filename(value):
             or value in ('.', '..') or any(ord(c) < 32 or ord(c) == 127 or c in '/\\' for c in value)):
         raise ToolError('Invalid artifact filename.')
     return value
+
+
+def _linked_document_options(item):
+    if type(item) is not dict or set(item)-{'attachment_id','offset','limit'} or 'attachment_id' not in item:
+        raise ToolError('Invalid linked document options.')
+    for name, low, high in (('attachment_id',1,MAX_EXACT_INTEGER),('offset',0,MAX_LINKED_DOCUMENT_OFFSET),('limit',1,100000)):
+        if name in item and (type(item[name]) is not int or not low<=item[name]<=high):
+            raise ToolError('Invalid linked document options.')
+    return dict(item)
 
 
 def _search_options(item):
@@ -172,7 +202,7 @@ def _judge_options(item):
 
 
 def _metadata_options(item):
-    allowed = {'sender', 'subject_contains', 'date_from', 'date_to', 'label', 'has_attachment', 'order_by', 'limit'}
+    allowed = {'sender', 'subject_contains', 'date_from', 'date_to', 'label', 'has_attachment', 'order_by', 'limit', 'cursor'}
     if type(item) is not dict or set(item)-allowed:
         raise ToolError('Invalid metadata filters.')
     for name, maximum in (('sender', 1000), ('subject_contains', 1000), ('label', 256), ('date_from', 10), ('date_to', 10)):
@@ -195,6 +225,9 @@ def _metadata_options(item):
         raise ToolError('Invalid metadata ordering.')
     if type(item.get('limit', 20)) is not int or not 1 <= item.get('limit', 20) <= 100:
         raise ToolError('Invalid metadata limit.')
+    cursor = item.get('cursor')
+    if cursor is not None and (type(cursor) is not str or not 1 <= len(cursor) <= 16384 or not re.fullmatch(r'[A-Za-z0-9_-]+', cursor)):
+        raise ToolError('Invalid metadata cursor.')
     return dict(item)
 
 
@@ -221,25 +254,32 @@ def _attachment_options(item, *, allow_raw=False, exact_ids=False):
 MAX_REJECTION_REASON_BYTES = 600
 
 
-async def _rejection_reason(reader, status_code, headers):
+async def _rejection_reason(reader, status_code, headers, *, document=False):
     """The gateway's `detail` for a 400, or None."""
     length = headers.get(b'content-length')
-    if (status_code != b'400' or length is None or not re.fullmatch(rb'[0-9]{1,4}', length)
+    if ((not document and status_code != b'400') or length is None or not re.fullmatch(rb'[0-9]{1,4}', length)
             or int(length) > MAX_REJECTION_REASON_BYTES
             or headers.get(b'content-type', b'').split(b';', 1)[0].lower() != b'application/json'):
         return None
     try:
-        detail = json.loads(await reader.readexactly(int(length))).get('detail')
+        value = json.loads(await reader.readexactly(int(length)))
+        if document:
+            reason=value.get('reason')
+            return reason if type(reason) is str and reason in _DOCUMENT_REASONS else None
+        detail = value.get('detail')
     except (ValueError, AttributeError, asyncio.IncompleteReadError):
         return None
     return detail if type(detail) is str and detail.isprintable() else None
 
 
 class GuestMailTools:
-    def __init__(self, workspace, capabilities, *, port=18080, timeout_seconds=TOOL_TIMEOUT_SECONDS):
+    def __init__(self, workspace, capabilities, *, port=18080, timeout_seconds=TOOL_TIMEOUT_SECONDS,
+                 batch_timeout_seconds=BATCH_TIMEOUT_SECONDS):
         if (type(port) is not int or port not in (18080, 18081)
                 or type(timeout_seconds) not in (int, float) or not math.isfinite(timeout_seconds)
-                or not 0 < timeout_seconds <= 60):
+                or not 0 < timeout_seconds <= 60
+                or type(batch_timeout_seconds) not in (int, float) or not math.isfinite(batch_timeout_seconds)
+                or not 0 < batch_timeout_seconds <= BATCH_TIMEOUT_SECONDS):
             raise ToolError('Invalid trusted guest tool configuration.')
         try:
             self._config = parse_tool_config(capabilities)
@@ -251,6 +291,7 @@ class GuestMailTools:
         self._capabilities = self._config.capabilities
         self._port = port
         self._timeout = timeout_seconds
+        self._batch_timeout = batch_timeout_seconds
         self._slots = asyncio.Semaphore(2)
         self._raw_downloader=None
         self._raw_workspace_fd=None
@@ -284,8 +325,9 @@ class GuestMailTools:
     async def _dispatch(self, name, args):
         """Return existing batch envelopes; cancellation propagates after close.
 
-        Each dispatch has one absolute deadline including admission waits. Batch
-        errors are per item and input order is preserved. The instance permits
+        Each dispatch has a batch deadline including admission waits; admitted
+        JSON items then get independent execution timers. Batch errors are per
+        item and input order is preserved. The instance permits
         two active requests across all dispatches. Supported thread content is
         text only; raw/Markdown conversion and message selection are unavailable.
         """
@@ -315,6 +357,10 @@ class GuestMailTools:
                 if set(args) != {'searches'}:
                     raise ToolError('Invalid search batch arguments.')
                 items, key = args['searches'], 'input'
+            elif name == 'read_linked_document_batch':
+                if set(args) != {'items'}:
+                    raise ToolError('Invalid linked document batch arguments.')
+                items, key = args['items'], 'input'
             elif name == 'get_attachment_batch':
                 if set(args) != {'items'}:
                     raise ToolError('Invalid attachment batch arguments.')
@@ -351,20 +397,42 @@ class GuestMailTools:
         except (ValueError, TypeError, UnicodeError, RecursionError):
             return {'error': 'Invalid or oversized tool arguments.'}
 
-        deadline = asyncio.get_running_loop().time() + self._timeout
+        deadline = asyncio.get_running_loop().time() + self._batch_timeout
         budget = [MAX_BATCH_RESPONSE_BYTES]
 
         async def one(item):
+            started = False
+            request_timer = None
+            batch_timer = asyncio.timeout_at(deadline)
             try:
-                async with asyncio.timeout_at(deadline):
+                async with batch_timer:
                     async with self._slots:
-                        return await self._item(name, item, options, budget)
+                        if asyncio.get_running_loop().time() >= deadline:
+                            raise TimeoutError()
+                        started = True
+                        request_timer = asyncio.timeout(self._timeout)
+                        async with request_timer:
+                            return await self._item(name, item, options, budget)
+            except GatewayError as error:
+                retryable=name in _READ_ONLY_TOOLS and error.status in (408,429,500,502,503,504)
+                if error.reason is not None:
+                    retryable=retryable and error.reason in ('provider_error','busy')
+                return _failure(str(error),reason=error.reason or ('request_timeout' if error.status in (408,504) else 'request_failed'),
+                    started=started,retryable=retryable)
             except ToolError as error:
-                return {'error': str(error)}
+                return _failure(str(error), reason='invalid_request', started=started)
             except TimeoutError:
-                return {'error': 'Guest tool deadline exceeded; interrupted operations may have completed. No retry was attempted.'}
-            except (OSError, ValueError, TypeError, UnicodeError, RecursionError, asyncio.IncompleteReadError):
-                return {'error': 'Guest tool request failed; operation outcome may be unknown. No retry was attempted.'}
+                reason = ('not_started' if not started else
+                    'request_timeout' if request_timer is not None and request_timer.expired() else
+                    'batch_timeout' if batch_timer.expired() else 'request_timeout')
+                return _failure('Guest tool deadline exceeded; interrupted operations may have completed. No retry was attempted.',
+                    reason=reason, started=started, retryable=name in _READ_ONLY_TOOLS)
+            except (OSError, asyncio.IncompleteReadError):
+                return _failure('Guest tool request failed; operation outcome may be unknown. No retry was attempted.',
+                    reason='request_failed', started=started, retryable=name in _READ_ONLY_TOOLS)
+            except (ValueError, TypeError, UnicodeError, RecursionError):
+                return _failure('Invalid guest tool request or response. No retry was attempted.',
+                    reason='invalid_request', started=started)
 
         if name=='get_attachment_batch' and self.tool_profile==RAW_PROFILE:
             return await self._attachment_batch(items,deadline,budget,one)
@@ -416,11 +484,17 @@ class GuestMailTools:
                 values=await downloader.download_many(tuple(raw_ids),deadline=deadline)
                 budget[0]-=len(json.dumps(values,allow_nan=False).encode('utf-8'))
                 if budget[0]<0: raise ToolError('Guest tool result exceeds its byte limit.')
-                for index,value in zip(raw_indices,values,strict=True):results[index]=value
+                for index,value in zip(raw_indices,values,strict=True):
+                    results[index] = (_failure(value['error'], reason='request_failed', started=None)
+                        if 'error' in value else value)
             except TimeoutError:
-                for index in raw_indices:results[index]={'error':'Guest tool deadline exceeded. No retry was attempted.'}
+                for index in raw_indices:
+                    results[index]=_failure('Guest raw transfer deadline exceeded. No retry was attempted.',
+                        reason='raw_transfer_timeout', started=None)
             except (OSError,ValueError,TypeError,UnicodeError,RecursionError):
-                for index in raw_indices:results[index]={'error':'Raw attachment download is unavailable. No retry was attempted.'}
+                for index in raw_indices:
+                    results[index]=_failure('Raw attachment download is unavailable. No retry was attempted.',
+                        reason='request_failed', started=None)
         if raw_indices:tasks.append(asyncio.create_task(raw()))
         selected=set(raw_indices)
         tasks.extend(asyncio.create_task(regular(index)) for index in range(len(items)) if index not in selected)
@@ -435,7 +509,15 @@ class GuestMailTools:
                 await asyncio.gather(joined,return_exceptions=True)
             await _drain(cleanup())
         if asyncio.get_running_loop().time()>=deadline:
-            return {'error':'Guest tool deadline exceeded. Verified unreturned files may remain charged.'}
+            # Never publish raw paths after the batch deadline. Verified files
+            # remain charged; successful JSON siblings can still be returned.
+            for index in raw_indices:
+                results[index]=_failure('Raw result was not published before the batch deadline; verified files may remain charged.',
+                    reason='batch_timeout', started=None)
+            result=_failure('Guest tool deadline exceeded. Verified unreturned files may remain charged.',
+                reason='batch_timeout', started=None)
+            result['results']=[{'input':item,'result':value} for item,value in zip(items,results,strict=True)]
+            return result
         if asyncio.current_task().cancelling():raise asyncio.CancelledError()
         return {'results':[{'input':item,'result':result} for item,result in zip(items,results,strict=True)]}
 
@@ -487,6 +569,9 @@ class GuestMailTools:
         if name == 'query_emails_batch':
             body = json.dumps(_metadata_options(item), ensure_ascii=False).encode('utf-8')
             return await self._request('POST', '/v1/query-emails', 'retrieval', body, budget)
+        if name == 'read_linked_document_batch':
+            body=json.dumps(_linked_document_options(item),ensure_ascii=False).encode('utf-8')
+            return await self._request('POST','/v1/documents/read','retrieval',body,budget)
         if name == 'find_facts':
             body = json.dumps(_facts_options(item), ensure_ascii=False).encode('utf-8')
             return await self._request('POST', '/v1/find-facts', 'retrieval', body, budget)
@@ -581,9 +666,10 @@ class GuestMailTools:
             if length is not None and (not re.fullmatch(rb'[0-9]{1,9}', length) or int(length) > MAX_RESPONSE_BYTES):
                 raise ToolError('Invalid or oversized gateway response length.')
             if int(first[1]) != status:
-                reason = await _rejection_reason(reader, first[1], headers)
-                raise ToolError('Gateway rejected the operation' + (f': {reason}' if reason else '.')
-                                + ' No retry was attempted.')
+                document=path=='/v1/documents/read'
+                reason = await _rejection_reason(reader, first[1], headers, document=document)
+                raise GatewayError('Gateway rejected the operation' + (f': {reason}' if reason else '.')
+                                   + ' No retry was attempted.', int(first[1]),reason=reason if document else None)
             if headers.get(b'content-type', b'').split(b';', 1)[0].lower() != b'application/json':
                 raise ToolError('Gateway response is not JSON.')
             chunks, size = [], 0

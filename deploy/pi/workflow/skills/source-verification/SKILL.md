@@ -11,4 +11,4 @@ Keep the message ID, thread ID when available, sender, sent date, and a short su
 
 For example, a snippet saying “approved the budget” may expand to “If finance signs off, we have approved the budget.” Report the condition and cite that message rather than calling approval final.
 
-Choose direct Gmail tools or `mcpScript` as useful. A focused search is enough when it resolves the question; a task list or verifier agent is optional. If evidence is missing, state precisely what remains unverified.
+Use the direct Gmail batch tools. A focused search is enough when it resolves the question; a task list or verifier agent is optional. If evidence is missing, state precisely what remains unverified.

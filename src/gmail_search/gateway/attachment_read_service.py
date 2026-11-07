@@ -92,6 +92,7 @@ def _text_projection(page, owner, attachment_id, offset, limit):
         raise ar.AttachmentReadUnavailable()
     result.update(
         extracted_text=page.text,
+        image_description=ar._image_description(page.image_description),
         offset=offset,
         limit=limit,
         total_chars=page.total_chars,

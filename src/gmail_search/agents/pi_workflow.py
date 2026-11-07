@@ -21,7 +21,7 @@ _SLUG = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 INSTRUCTION = """
 # Optional workflow capabilities
 
-You choose how to investigate: use Gmail tools directly, use mcpScript to
+You choose how to investigate: use Gmail tools directly, use direct tools to
 batch/filter tool results, or delegate independent investigations with subagent.
 Use todo when tracking outstanding work helps. None of these is a mandatory step.
 The mail-researcher and mail-verifier agents have Gmail access and fresh contexts.
@@ -79,7 +79,7 @@ def prepare_workflow(
     _write_json(directory / "mcp.json", config)
     # Native child mcp: selectors use this discovery path and the adapter's
     # metadata cache; they do not read its explicit --mcp-config argument.
-    _write_json(directory / "agent/mcp.json", config)
+    _write_json(directory / "agent/mcp-adapter.json", config)
     _write_json(directory / "agent/models.json", json.loads(models_path.read_text()))
     _write_json(directory / "agent/settings.json", {
         "subagents": {

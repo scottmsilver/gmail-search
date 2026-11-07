@@ -1,15 +1,11 @@
-import base64
-from concurrent.futures import ThreadPoolExecutor
 import logging
-import os
 from pathlib import Path
-import time
 from typing import Any
 
 import fitz  # pymupdf
-import httpx
 
 from gmail_search.extract import ExtractResult
+from gmail_search.extract.ocr import ocr_images
 
 logger = logging.getLogger(__name__)
 
@@ -19,62 +15,10 @@ RENDER_DPI = 150
 # embedding API rejected on every pass (issue #12).
 MAX_RENDER_SIDE_PX = 4000
 
-OCR_MODEL = "google/gemini-3-flash-preview"
-OCR_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
-OCR_PROMPT = (
-    "Extract all text from this scanned document page verbatim, preserving headings, "
-    "line items, amounts, dates, and any handwritten entries. Output only the extracted text."
-)
-
-
-def _ocr_page_image(client: httpx.Client, img_path: Path, api_key: str, model: str) -> str:
-    b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
-    body = {
-        "model": model,
-        "provider": {"zdr": True, "data_collection": "deny"},
-        "temperature": 0.0,
-        "max_tokens": 2000,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": OCR_PROMPT},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                ],
-            }
-        ],
-    }
-    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
-    for attempt in range(3):
-        try:
-            resp = client.post(OCR_ENDPOINT, json=body, headers=headers, timeout=60.0)
-            if resp.status_code in {429, 500, 502, 503, 504} and attempt < 2:
-                time.sleep(2**attempt)
-                continue
-            resp.raise_for_status()
-            choices = resp.json().get("choices") or []
-            text = (choices[0].get("message") or {}).get("content") or "" if choices else ""
-            return text.replace("\x00", "").strip()
-        except Exception as e:
-            if attempt == 2:
-                logger.warning(f"OCR failed for {img_path}: {e}")
-            else:
-                time.sleep(2**attempt)
-    return ""
-
 
 def _ocr_pdf_images(images: list[Path], config: dict[str, Any]) -> str | None:
-    if not images or not config.get("ocr", True):
-        return None
-    api_key = config.get("openrouter_key") or os.environ.get("OPENROUTER_KEY") or os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
-        return None
-    model = config.get("ocr_model", OCR_MODEL)
-    with httpx.Client(timeout=60.0) as client:
-        with ThreadPoolExecutor(max_workers=min(4, len(images))) as pool:
-            parts = list(pool.map(lambda p: _ocr_page_image(client, p, api_key, model), images))
-    non_empty = [p for p in parts if p]
-    return "\n\n".join(non_empty) if non_empty else None
+    result = ocr_images(images, config)
+    return result.text if result is not None else None
 
 
 def _render_matrix(page) -> "fitz.Matrix":
@@ -130,7 +74,8 @@ def extract_pdf(file_path: Path, config: dict[str, Any]) -> ExtractResult | None
     if len(doc) > max_pages:
         logger.info(f"Reached page limit ({max_pages}), skipped {len(doc) - max_pages} pages for image rendering")
 
+    render_complete = len(images) == min(len(doc), max_pages)
     doc.close()
-    if full_text is None and images:
+    if full_text is None and images and render_complete:
         full_text = _ocr_pdf_images(images, config)
     return ExtractResult(text=full_text, images=images)

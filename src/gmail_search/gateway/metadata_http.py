@@ -12,7 +12,7 @@ def add_metadata_routes(app, service, token_from_request, read_json):
         token = token_from_request(request)
         await service.authorize(token)
         value = await read_json(request)
-        allowed = {'sender', 'subject_contains', 'date_from', 'date_to', 'label', 'has_attachment', 'order_by', 'limit'}
+        allowed = {'sender', 'subject_contains', 'date_from', 'date_to', 'label', 'has_attachment', 'order_by', 'limit', 'cursor'}
         if set(value)-allowed:
             raise HTTPException(400, 'Invalid metadata request')
         try:

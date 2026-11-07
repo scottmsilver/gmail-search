@@ -612,14 +612,14 @@ def test_context_window_env_override(monkeypatch):
     assert "150,000" in text
 
 
-def test_render_instruction_uses_prefixed_tool_names_and_mcp_script():
+def test_render_instruction_uses_only_available_prefixed_tools():
     """Tool names in the prompt must match the adapter-registered names
-    (gmail_-prefixed), and mcpScript must be documented. No bare
+    (gmail_-prefixed), without advertising removed adapter tools. No bare
     (unprefixed) call form of a gmail tool should remain — that would
     point the model at a tool name the server doesn't register."""
     text = runtime_pi.render_instruction("anthropic/claude-test")
     assert "gmail_search_emails_batch" in text
-    assert "mcpScript" in text
+    assert "mcpScript" not in text
     assert "search_emails_batch(" not in text.replace("gmail_search_emails_batch(", "")
 
 

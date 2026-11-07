@@ -15,7 +15,7 @@ def _columns(text: str, *, int8: str = '', float8: str = '', timestamptz: str = 
 
 ANALYTICAL_SCHEMA = MappingProxyType({
     'messages': _columns('id thread_id from_addr to_addr subject body_text date labels'),
-    'attachments': _columns('message_id filename mime_type extracted_text fetch_status', int8='id size_bytes'),
+    'attachments': _columns('message_id filename mime_type extracted_text image_description fetch_status', int8='id size_bytes'),
     'thread_summary': _columns('thread_id subject participants all_from_addrs all_labels date_first date_last', int8='message_count'),
     'message_summaries': _columns('message_id summary model created_at'),
     'topics': _columns('topic_id parent_id label top_senders sample_subjects', int8='depth message_count'),

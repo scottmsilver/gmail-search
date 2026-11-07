@@ -11,7 +11,7 @@ export default createMcpAdapter({
       directTools: true, disableProxyTool: true, scriptMode: false,
       autoAuth: false, sampling: false, elicitation: false, outputGuard: true,
       warnOnLargeDirectTools: false, notifyOnStartupConnect: false,
-      toolPrefix: 'server', requestTimeoutMs: 30000,
+      toolPrefix: 'server', requestTimeoutMs: 35000,
     },
     mcpServers: {
       mail: {

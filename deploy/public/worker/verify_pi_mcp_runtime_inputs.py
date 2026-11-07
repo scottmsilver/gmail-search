@@ -126,6 +126,14 @@ def snapshot(runtime, packages, destination):
         copy(packages / name, destination / 'pi-pkgs' / name)
 
 
+
+def verify_candidate_package_files(packages):
+    """Require the reviewed current lock, separately from historical VM pins."""
+    reviewed = Path(__file__).parents[2] / 'pi/pi-pkgs'
+    for name in ('package.json', 'package-lock.json'):
+        if (Path(packages) / name).read_bytes() != (reviewed / name).read_bytes():
+            raise ValueError('Unreviewed candidate package files')
+
 def main():
     if os.geteuid() != 0:
         raise ValueError('Builder requires root-owned trusted staging and execution')

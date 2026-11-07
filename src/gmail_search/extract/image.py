@@ -3,13 +3,19 @@ from pathlib import Path
 from typing import Any
 
 from gmail_search.extract import ExtractResult
+from gmail_search.extract.ocr import ocr_images
 
 logger = logging.getLogger(__name__)
 
 
 def extract_image(file_path: Path, config: dict[str, Any]) -> ExtractResult:
-    """Passthrough for standard image formats (jpg, png, gif, webp)."""
-    return ExtractResult(text=None, images=[file_path])
+    """OCR standard images while preserving the original embedding source."""
+    result = ocr_images([file_path], config, describe=True)
+    return ExtractResult(
+        text=result.text if result is not None else None,
+        images=[file_path],
+        description=result.description if result is not None else None,
+    )
 
 
 def extract_heic(file_path: Path, config: dict[str, Any]) -> ExtractResult | None:
@@ -24,7 +30,7 @@ def extract_heic(file_path: Path, config: dict[str, Any]) -> ExtractResult | Non
         jpeg_path = file_path.with_suffix(".jpg")
         img.convert("RGB").save(jpeg_path, "JPEG", quality=85)
         img.close()
-        return ExtractResult(text=None, images=[jpeg_path])
+        return extract_image(jpeg_path, config)
     except Exception as e:
         logger.warning(f"Failed to convert HEIC {file_path}: {e}")
         return None

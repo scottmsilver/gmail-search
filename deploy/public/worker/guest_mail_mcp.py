@@ -18,7 +18,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from guest_tool_config import LEGACY_PROFILE, READ_PROFILE, RAW_PROFILE, LEGACY_TOOLS, READ_TOOLS, RAW_TOOLS
 from guest_mail_tool_cli import RUN_ROOT, _capabilities
-from guest_mail_tools import GuestMailTools, MAX_EXACT_INTEGER, ToolError, _invalid_constant, _object, _drain, _search_options, _facts_options, _judge_options, _metadata_options, _attachment_options
+from guest_mail_tools import GuestMailTools, MAX_EXACT_INTEGER, MAX_LINKED_DOCUMENT_OFFSET, ToolError, _invalid_constant, _object, _drain, _search_options, _facts_options, _judge_options, _metadata_options, _attachment_options, _linked_document_options
 
 
 MAX_INPUT_LINE_BYTES = 256 * 1024
@@ -235,7 +235,7 @@ def _tool_definitions(profile=LEGACY_PROFILE):
         },
         {
             "name": "query_emails_batch",
-            "description": "Filter mail by sender, subject, dates, label or attachment presence. Returns threads in matching-message date order; read coverage for limits.",
+            "description": "List mail by sender, subject, dates, label or attachment presence in matching-message date order. Follow next_cursor with the same filters and order until it is null. Check coverage.inventory_complete and reasons; a complete page alone does not mean the inventory is complete. Pagination is best effort over live mail.",
             "inputSchema": {
                 "type": "object", "additionalProperties": False, "required": ["filters"],
                 "properties": {"filters": {**batch, "items": {
@@ -249,6 +249,8 @@ def _tool_definitions(profile=LEGACY_PROFILE):
                         "has_attachment": {"type": ["boolean", "null"]},
                         "order_by": {"enum": ["date_desc", "date_asc"]},
                         "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "cursor": {"type": ["string", "null"], "minLength": 1, "maxLength": 16384,
+                                   "description": "Opaque next_cursor from the preceding page; preserve all filters and sort order."},
                     },
                 }}},
             },
@@ -296,6 +298,21 @@ def _tool_definitions(profile=LEGACY_PROFILE):
             elif type(value) is list:
                 for child in value:supported(child)
         for definition in definitions:supported(definition['inputSchema'])
+    if profile==RAW_PROFILE:
+        definitions.append({
+            'name':'read_linked_document_batch',
+            'description':('Read live text from Google Docs, Sheets or Slides linked in your mail. '
+                'Use attachment IDs from thread manifests with Drive: filenames. Returns source URL, '
+                'modified time, paging and coverage; Sheets may cover only the first sheet. '
+                'Requires this mailbox owner\'s existing Drive permission. Does not modify documents.'),
+            'inputSchema':{'type':'object','additionalProperties':False,'required':['items'],
+                'properties':{'items':{**batch,'items':{'type':'object','additionalProperties':False,
+                    'required':['attachment_id'],'properties':{
+                        'attachment_id':{'type':'integer','minimum':1,'description':'Mailbox attachment ID, maximum '+str(MAX_EXACT_INTEGER)},
+                        'offset':{'type':'integer','minimum':0,'maximum':MAX_LINKED_DOCUMENT_OFFSET},
+                        'limit':{'type':'integer','minimum':1,'maximum':100000}}}}}},
+            'outputSchema':_output_schema(),
+        })
     allowed=_allowed_tools(profile)
     return [item for item in definitions if item['name'] in allowed]
 
@@ -323,6 +340,14 @@ def _valid_arguments(name, arguments, *, allow_raw=False, exact_ids=False):
                 _metadata_options(item)
         except (ValueError, TypeError, UnicodeError):
             return False
+        return True
+    if name == "read_linked_document_batch":
+        values=arguments.get('items')
+        if set(arguments)!={'items'} or type(values) is not list or not 1<=len(values)<=20:
+            return False
+        try:
+            for item in values:_linked_document_options(item)
+        except (ValueError,TypeError):return False
         return True
     if name == "get_attachment_batch":
         values=arguments.get("items")

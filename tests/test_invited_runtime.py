@@ -24,7 +24,7 @@ def _envelope(tmp_path):
 
 
 @pytest.mark.parametrize('runtime,profile,client',[
-    ('pi','mail-agent-pi-v1','pi-0.84.4'),('claude','mail-agent-claude-v1','claude-2.1.272')])
+    ('pi','mail-agent-pi-v1','pi-1.5.0'),('claude','mail-agent-claude-v1','claude-2.1.272')])
 def test_envelope_has_full_tool_profile_and_only_run_scoped_authority(tmp_path,runtime,profile,client):
     s=_envelope(tmp_path)
     packet=s.envelope(s.lease,'Find my receipts',runtime)
@@ -40,6 +40,8 @@ def test_envelope_has_full_tool_profile_and_only_run_scoped_authority(tmp_path,r
         rows=db.execute('SELECT run_id,audience FROM capabilities').fetchall()
         assert {row['audience'] for row in rows}=={'sql','retrieval','artifact','attachment','inference','events'}
         assert {row['run_id'] for row in rows}=={s.lease.run_id}
+    assert Capabilities(s.registry).authorize(value['tool_config']['capabilities']['retrieval'],
+        audience='retrieval',operation='document.read').owner_id=='alice'
 
 
 def test_a_packet_is_refused_under_another_runtime(tmp_path):
@@ -287,9 +289,9 @@ def _provider(anthropic_key=None,claude_oauth_token=None,claude_login_file=None)
 
 
 @pytest.mark.parametrize('credentials,expected',[
-    (dict(anthropic_key='k'),{'pi-0.84.4':'api_key','claude-2.1.272':'api_key'}),
+    (dict(anthropic_key='k'),{'pi-1.5.0':'api_key','claude-2.1.272':'api_key'}),
     (dict(claude_oauth_token='t'),{'claude-2.1.272':'oauth'}),
-    (dict(anthropic_key='k',claude_oauth_token='t'),{'pi-0.84.4':'api_key','claude-2.1.272':'oauth'}),
+    (dict(anthropic_key='k',claude_oauth_token='t'),{'pi-1.5.0':'api_key','claude-2.1.272':'oauth'}),
     (dict(claude_login_file=Path('/home/owner/.claude/.credentials.json')),{'claude-2.1.272':'oauth'}),
 ])
 def test_each_runtime_gets_only_a_credential_it_may_use(credentials,expected):
@@ -477,7 +479,7 @@ def test_each_runtime_binds_its_own_profile_when_all_are_configured(tmp_path):
     def service(name):
         return SimpleNamespace(bind_profile=lambda run,profile,name=name:bound.__setitem__(name,profile))
     provider=service('anthropic')
-    provider.transports_by_client={'pi-0.84.4':object(),'claude-2.1.272':object()}
+    provider.transports_by_client={'pi-1.5.0':object(),'claude-2.1.272':object()}
     rates=SimpleNamespace(input_units_per_token=2,output_units_per_token=3)
     envelope=envelope_factory(Capabilities(s.registry),provider,rates,
                               gemini=service('gemini'),openrouter=service('openrouter'))

@@ -34,8 +34,10 @@ from .gateway.facts_service import FactsOwnerContext, RunFactsService
 from .gateway.full_agent_remote import FULL_LIMITS, GUEST_PROFILES, SSHFullAgentBackend, SSHTransport, validate_bootstrap
 from .gateway.http import create_gateway_app
 from .gateway.maintenance import GateReader, ReleaseIdentity
+from .gateway.linked_document_runtime import linked_document_service
 from .gateway.metadata_service import RunMetadataService
 from .gateway.partition_profiles import TEXT_OWNER_PARTITIONS_V1 as TEXT
+from .pi_version import PI_CLIENT_PROFILE
 from .gateway.provider import AnthropicRunService, ProviderProfile, _finish
 from .gateway.effort_router import EffortRouter
 from .gateway.escalation import LADDER_MODELS, RunEscalation
@@ -72,6 +74,8 @@ class ProductionBackend(SSHFullAgentBackend):
 class Runtime:
     browser_app: object
     gateway_app: object
+    runs: object = None
+    conversations: object = None
 
 
 @contextmanager
@@ -174,7 +178,7 @@ MAX_CONCURRENT_RUNS=5
 DATA_GLOBAL_CONCURRENCY=16
 DATA_OWNER_CONCURRENCY=8
 # Each guest runtime speaks to the gateway through its own qualified CLI profile.
-CLIENT_PROFILES={'pi':'pi-0.84.4','claude':'claude-2.1.272'}
+CLIENT_PROFILES={'pi':PI_CLIENT_PROFILE,'claude':'claude-2.1.272'}
 # Guests are told this cap; the gateway refuses anything above it.
 OUTPUT_TOKEN_LIMIT=4096
 # Pi on Gemini. MEDIUM is the legacy Pi default; thought tokens bill as output.
@@ -302,7 +306,7 @@ def envelope_factory(capabilities,provider,rates,*,gemini=None,openrouter=None,r
             ttl=FULL_LIMITS.wall_seconds).secret
             for audience,operations in (
                 ('sql',{'schema','query'}),
-                ('retrieval',{'thread.get','search','facts.find','query.emails','judge'}),
+                ('retrieval',{'thread.get','search','facts.find','query.emails','judge','document.read'}),
                 ('attachment',{'meta','text','raw'}),
                 ('artifact',{'artifact.commit','artifact.read'}),
                 ('inference',{'generate'}),('events',{'append'}))}
@@ -451,6 +455,8 @@ async def open_runtime(config):
             facts=RunFactsService(caps,search_reader,embedder,
                 owners={o.id:FactsOwnerContext(o.id,o.email) for o in config.owners}),
             metadata=RunMetadataService(caps,gateway),
+            linked_documents=linked_document_service(caps,attachment_reader,
+                {o.id:o.email for o in config.owners},stack),
             attachment_reads=RunAttachmentReadService(caps,attachment_reader),
             raw_attachments=RunRawAttachmentService(caps,source,
                 admission=DataAdmission(global_concurrency=2,owner_concurrency=1)),
@@ -487,4 +493,4 @@ async def open_runtime(config):
             artifacts=artifacts,mail=BrowserMail(gateway,attachment_reader=attachment_reader,
                 attachment_source=source),startup_prepared=True,runtimes=envelope_for.runtimes)
         gate.require_ready()
-        yield Runtime(browser_app,gateway_app)
+        yield Runtime(browser_app,gateway_app,runs,conversations)

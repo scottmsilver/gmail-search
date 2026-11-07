@@ -3,7 +3,7 @@
 # only thing between model-driven bash and the host.
 FROM node:24-bookworm-slim
 
-ARG PI_VERSION=0.84.4
+ARG PI_VERSION=1.5.0
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -11,8 +11,6 @@ RUN apt-get update \
        python3 python3-pandas python3-matplotlib python3-numpy \
        python3-openpyxl python3-docx python3-pypdf python3-requests \
   && rm -rf /var/lib/apt/lists/*
-
-RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}"
 
 # pi-mcp-adapter gives pi direct MCP access to the gmail-search tools server;
 # it replaces the hand-rolled gmail-tools bridge extension. typebox is a hard
@@ -24,10 +22,12 @@ RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSIO
 # reproducible instead of re-resolving npm's graph on every image build;
 # regenerate the lockfile with `npm install --ignore-scripts
 # --package-lock-only` in that directory after bumping a version there.
-COPY pi-pkgs/package.json pi-pkgs/package-lock.json /opt/pi-pkgs/
-RUN cd /opt/pi-pkgs && npm ci --ignore-scripts
-COPY mcp.json /opt/gmail-mcp.json
-COPY workflow /opt/pi-workflow
+COPY --chmod=0644 pi-pkgs/package.json pi-pkgs/package-lock.json /opt/pi-pkgs/
+RUN chmod 0755 /opt/pi-pkgs && cd /opt/pi-pkgs && npm ci --ignore-scripts \
+  && test "$(node -p 'require("./node_modules/@earendil-works/pi-coding-agent/package.json").version')" = "$PI_VERSION" \
+  && ln -s /opt/pi-pkgs/node_modules/.bin/pi /usr/local/bin/pi
+COPY --chmod=0644 mcp.json /opt/gmail-mcp.json
+COPY --chmod=0755 workflow /opt/pi-workflow
 RUN ln -s /opt/pi-pkgs/node_modules /opt/pi-workflow/node_modules
 
 # node:24 ships a `node` user at uid 1000; rename it so the workspace

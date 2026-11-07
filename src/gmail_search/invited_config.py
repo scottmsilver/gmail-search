@@ -15,6 +15,7 @@ from .auth.invited_broker import BoundGmailBroker
 from .gateway.database import ReaderCredential
 from .gateway.maintenance import ReleaseIdentity
 from .gateway.partition_profiles import TEXT_OWNER_PARTITIONS_V1
+from .pi_version import PI_CLIENT_PROFILE
 from .gateway.provider import ProviderProfile
 from .gateway.search_embedding import GeminiEmbeddingProfile
 from .gateway.search_index import IndexBinding
@@ -356,7 +357,7 @@ def _provider(value: Any) -> ProviderConfig:
         output_token_limit=4096,
         input_units_per_token=input_rate,
         output_units_per_token=output_rate,
-        client_profile="pi-0.84.4",
+        client_profile=PI_CLIENT_PROFILE,
         effort="high",
     )
     GeminiEmbeddingProfile(embedding_rate)

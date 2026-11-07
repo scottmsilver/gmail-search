@@ -1,13 +1,13 @@
 """Closed Google generateContent boundary; server-owned model and thinking level.
 
 Reference: https://ai.google.dev/api/generate-content (2026-09-15).
-Local function tools and text/thought history only. No external content references,
+Local function tools, text/thought history, and bounded inline images. No external content references,
 hosted tools, caches, audio or image generation. Not yet real Pi qualification.
 """
 from dataclasses import dataclass, replace
 
 from .inference import (_plain_json, _copy, _object, _array, _text, _name,
-                        _integer, _boolean, _schema, _reject, MAX_OUTPUT_TOKENS)
+                        _integer, _boolean, _schema, _reject, MAX_OUTPUT_TOKENS, ImageBudget)
 from .escalation import LADDER, LADDER_MODELS, step_of
 from .provider import AnthropicRunService, ProviderProfile
 from .registry import AccessDenied
@@ -23,11 +23,24 @@ def endpoint(model):
     return f'https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent?alt=sse'
 
 
-def _part(part, role, names):
-    _object(part, '', 'text thought thoughtSignature functionCall functionResponse')
-    kind = set(part) & {'text', 'functionCall', 'functionResponse'}
+def _image_part(part, images):
+    _object(part, 'inlineData')
+    value = _object(part['inlineData'], 'mimeType data')
+    images.validate(value['mimeType'], value['data'])
+
+
+def _part(part, role, names, images=None):
+    # The streaming response parser also validates model parts here. It never
+    # accepts image output; request callers share one budget across user parts.
+    images = images if images is not None else ImageBudget()
+    _object(part, '', 'text thought thoughtSignature functionCall functionResponse inlineData')
+    kind = set(part) & {'text', 'functionCall', 'functionResponse', 'inlineData'}
     if len(kind) != 1:
         _reject()
+    if 'inlineData' in part:
+        if role != 'user':
+            _reject()
+        _image_part(part, images)
     if 'thought' in part:
         if role != 'model' or 'text' not in part:
             _reject()
@@ -43,11 +56,14 @@ def _part(part, role, names):
             continue
         if role != ('model' if key == 'functionCall' else 'user'):
             _reject()
-        value = _object(part[key], f'name {payload}', 'id')
+        value = _object(part[key], f'name {payload}', 'id parts' if key == 'functionResponse' else 'id')
         if _name(value['name']) not in names or type(value[payload]) is not dict:
             _reject()
         if 'id' in value:
             _text(value['id'], 256, empty=False)
+        if 'parts' in value:
+            for image in _array(value['parts'], 8, nonempty=True):
+                _image_part(image, images)
 
 
 def compile_gemini_request(body, *, max_output_tokens, thinking_level):
@@ -68,12 +84,13 @@ def compile_gemini_request(body, *, max_output_tokens, thinking_level):
             _schema(declaration['parametersJsonSchema'])
             if 'description' in declaration:
                 _text(declaration['description'], 32768)
+    images = ImageBudget()
     for content in _array(body['contents'], 512, nonempty=True):
         _object(content, 'role parts')
         if content['role'] not in ('user', 'model'):
             _reject()
         for part in _array(content['parts'], 2048, nonempty=True):
-            _part(part, content['role'], names)
+            _part(part, content['role'], names, images)
     if 'systemInstruction' in body:
         system = _object(body['systemInstruction'], 'parts', 'role')
         if system.get('role', 'user') not in ('user', 'system'):

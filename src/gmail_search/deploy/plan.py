@@ -26,6 +26,10 @@ WORKER_FILES = {
 IMAGE_INPUTS = (
     'deploy/public/worker/workflow-agents/', 'deploy/public/worker/warm-jiti-cache.sh',
     'deploy/public/worker/warm_jiti_cache.py', 'deploy/public/worker/pi-mcp-runtime-inputs.json',
+    'deploy/public/worker/pi-1.5-runtime-inputs.json',
+    'deploy/public/worker/prepare-full-agent-runtime.sh',
+    'deploy/public/worker/verify_pi_mcp_runtime_inputs.py',
+    'deploy/public/worker/stage_pi_npm_candidate.py',
     'deploy/pi/pi-pkgs/package.json', 'deploy/pi/pi-pkgs/package-lock.json',
 )
 NOT_SHIPPED = re.compile(r'^(docs/|tests/|scripts/|\.claude/|\.github/|\.githooks/|web/scripts/)|\.md$|^\.gitignore$'
@@ -36,6 +40,7 @@ NOT_SHIPPED = re.compile(r'^(docs/|tests/|scripts/|\.claude/|\.github/|\.githook
                          # (phases.py:package_phase), so these are never shipped and a change to one
                          # must not permanently refuse every future deploy (#70).
                          r'|^deploy/public/migrate_[^/]+\.py$')
+SYNTHETIC_ONLY = {'deploy/public/worker/guest-pi-mail-mcp.ts'}
 # The controller runs from the main checkout's venv: a dependency change needs
 # `uv sync` there, which is the owner's step, not the deployer's.
 DEPENDENCIES = {'pyproject.toml', 'uv.lock', 'web/package.json', 'web/package-lock.json', 'web/bun.lock'}
@@ -43,6 +48,8 @@ DEPENDENCIES = {'pyproject.toml', 'uv.lock', 'web/package.json', 'web/package-lo
 # templates (server.py finds them beside src/), the watchdog the timer runs,
 # and the owner Pi container's model registry.
 OWNER_PATHS = ('templates/', 'scripts/serve_watchdog.sh', 'deploy/pi/models.json')
+OWNER_PI_FILES = {'deploy/pi/Dockerfile', 'deploy/pi/mcp.json',
+                  'deploy/pi/pi-pkgs/package.json', 'deploy/pi/pi-pkgs/package-lock.json'}
 REVIEWED_SCHEMA = re.compile(r"^REVIEWED_SCHEMA_BLOB = '([0-9a-f]{40})'$", re.M)
 
 
@@ -62,9 +69,12 @@ def classify(paths, guest_files, *, owner_track: bool = False) -> Batch:
     batch = Batch()
     guest = {WORKER_DIR + name for name in guest_files}
     for path in paths:
-        if owner_track and path.startswith(OWNER_PATHS):
+        if owner_track and (path.startswith(OWNER_PATHS) or
+                (owner_pi_changed([path]) and not path.startswith(IMAGE_INPUTS))):
             continue
         if path in DEPENDENCIES:
+            batch.manual.append(path)
+        elif owner_pi_changed([path]) and not path.startswith(IMAGE_INPUTS):
             batch.manual.append(path)
         elif path in WORKER_FILES or path in guest or path.startswith(IMAGE_INPUTS):
             if path in WORKER_FILES:
@@ -73,7 +83,7 @@ def classify(paths, guest_files, *, owner_track: bool = False) -> Batch:
                 batch.kinds.add(IMAGE)
             if path.startswith('src/'):
                 batch.kinds.add(CONTROLLER)
-        elif NOT_SHIPPED.search(path):
+        elif path in SYNTHETIC_ONLY or NOT_SHIPPED.search(path):
             continue  # after the shipped paths: workflow agents are .md files
         elif path.startswith('src/'):
             batch.kinds.add(CONTROLLER)
@@ -91,8 +101,12 @@ def classify(paths, guest_files, *, owner_track: bool = False) -> Batch:
 def classify_owner(paths) -> bool:
     """Whether the owner daemons run anything these paths change: any shipped
     src/ or web/ path (serve, mcp and supervise import widely), or OWNER_PATHS."""
-    return any(p.startswith(OWNER_PATHS) or (p.startswith(('src/', 'web/')) and not NOT_SHIPPED.search(p))
+    return owner_pi_changed(paths) or any(p.startswith(OWNER_PATHS) or (p.startswith(('src/', 'web/')) and not NOT_SHIPPED.search(p))
                for p in paths)
+
+
+def owner_pi_changed(paths) -> bool:
+    return any(path in OWNER_PI_FILES or path.startswith('deploy/pi/workflow/') for path in paths)
 
 
 def schema_reviewed(schema_blob: str, checks_source: str) -> bool:

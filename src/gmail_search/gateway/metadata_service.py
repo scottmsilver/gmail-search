@@ -5,6 +5,11 @@ embedding provider, search index or bootstrap identity is accepted.
 """
 
 import asyncio
+import base64
+import binascii
+import hashlib
+import hmac
+import secrets
 from datetime import date
 import json
 import re
@@ -17,6 +22,7 @@ from .service import _drain
 from .tool_deadline import tool_deadline
 
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_CURSOR_CHARS = 16384
 _COLUMNS = (
     "owner_id",
     "thread_id",
@@ -27,6 +33,7 @@ _COLUMNS = (
     "date_first",
     "date_last",
     "snippet",
+    "matching_date",
 )
 
 
@@ -81,6 +88,7 @@ def _statement(
     has_attachment,
     order_by,
     limit,
+    after=None,
 ):
     # Literal quoting handles apostrophes/backslashes without interpolating SQL
     # syntax from values; the analytical compiler subsequently binds literals.
@@ -103,11 +111,16 @@ def _statement(
             + "EXISTS(SELECT 1 FROM attachments a WHERE a.user_id=m.user_id AND a.message_id=m.id)"
         )
     direction = "DESC" if order_by == "date_desc" else "ASC"
+    continuation = ""
+    if after is not None:
+        day, thread = map(literal, after)
+        comparison = "<" if order_by == "date_desc" else ">"
+        continuation = f"WHERE matching_date {comparison} {day} OR (matching_date={day} AND thread_id>{thread})"
     return f"""WITH matched AS (
         SELECT m.user_id,m.thread_id,MAX(m.date) AS matching_date FROM messages m
         WHERE {" AND ".join(where)} GROUP BY m.user_id,m.thread_id
     ), picked AS (
-        SELECT user_id,thread_id,matching_date FROM matched
+        SELECT user_id,thread_id,matching_date FROM matched {continuation}
         ORDER BY matching_date {direction},thread_id ASC LIMIT {limit + 1}
     ), latest AS (
         SELECT m.user_id,m.thread_id,substr(m.body_text,1,500) AS snippet,
@@ -117,7 +130,7 @@ def _statement(
         WHERE m.user_id={literal(owner)}
     )
     SELECT p.user_id AS owner_id,p.thread_id,t.thread_id AS summary_id,t.subject,t.participants,
-        t.message_count,t.date_first,t.date_last,l.snippet
+        t.message_count,t.date_first,t.date_last,l.snippet,p.matching_date
     FROM picked p LEFT JOIN thread_summary t ON t.user_id=p.user_id AND t.thread_id=p.thread_id
         LEFT JOIN latest l ON l.user_id=p.user_id AND l.thread_id=p.thread_id AND l.position=1
     ORDER BY p.matching_date {direction},p.thread_id ASC"""
@@ -127,105 +140,122 @@ def _invalid():
     raise RuntimeError("Invalid metadata result")
 
 
-def _format(result, owner, limit):
-    if (
-        not isinstance(result, QueryResult)
-        or result.columns != _COLUMNS
-        or type(result.complete) is not bool
-        or not isinstance(result.rows, (tuple, list))
-        or len(result.rows) > limit + 1
-    ):
+def _scope(owner, options):
+    value = json.dumps([owner, options], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _encode_cursor(key, scope, position, gaps):
+    payload = json.dumps([1, scope, *position, sorted(gaps)], ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+    signed = payload + hmac.digest(key, payload, "sha256")
+    return base64.urlsafe_b64encode(signed).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(value, key, scope):
+    if value is None:
+        return None, set()
+    _text(value, MAX_CURSOR_CHARS, empty=False)
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+            raise ValueError()
+        signed = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
+        if base64.urlsafe_b64encode(signed).decode("ascii").rstrip("=") != value:
+            raise ValueError()
+        payload, signature = signed[:-32], signed[-32:]
+        if not hmac.compare_digest(signature, hmac.digest(key, payload, "sha256")):
+            raise ValueError()
+        parts = json.loads(payload)
+        if type(parts) is not list or len(parts) != 5 or type(parts[0]) is not int or parts[0] != 1 or parts[1] != scope:
+            raise ValueError()
+        day, thread, gaps = parts[2:]
+        _text(day, 128, empty=False)
+        _text(thread, 2048, empty=False)
+        if type(gaps) is not list or gaps not in ([], ["missing_summary"]):
+            raise ValueError()
+        return (day, thread), set(gaps)
+    except (ValueError, TypeError, UnicodeError, binascii.Error):
+        raise ValueError("Invalid metadata cursor") from None
+
+
+def _entry(item):
+    if item["summary_id"] is None:
+        return None
+    if item["summary_id"] != item["thread_id"]:
         _invalid()
-    reasons = set()
-    if not result.complete:
-        reasons.add("query_budget")
+    if item["snippet"] is None:
+        item["snippet"] = ""
+    for key in ("subject", "date_first", "date_last", "snippet", "participants"):
+        _text(item[key], MAX_RESPONSE_BYTES)
+    if len(item["snippet"]) > 500 or type(item["message_count"]) is not int or item["message_count"] < 0:
+        _invalid()
+    participants = json.loads(item["participants"])
+    if type(participants) is not list:
+        _invalid()
+    for participant in participants:
+        _text(participant, MAX_RESPONSE_BYTES)
+    entry = {key: item[key] for key in ("thread_id", "subject", "message_count", "date_first", "date_last", "snippet")}
+    entry.update(participants=participants, cite_ref=item["thread_id"])
+    return entry
+
+
+def _format(result, owner, limit, after, prior_gaps):
+    if (not isinstance(result, QueryResult) or result.columns != _COLUMNS
+            or type(result.complete) is not bool or not isinstance(result.rows, (tuple, list))
+            or len(result.rows) > limit + 1):
+        _invalid()
+    reasons = set() if result.complete else {"query_budget"}
     if len(result.rows) > limit:
         reasons.add("result_limit")
-    output = []
-    seen = set()
-    size = 0
+    output, missing, seen = [], [], set()
+    size, scanned, position = 0, 0, after
+    reserve = min(MAX_CURSOR_CHARS + 4096, MAX_RESPONSE_BYTES // 2)
     for index, raw in enumerate(result.rows):
         if not isinstance(raw, (tuple, list)) or len(raw) != len(_COLUMNS):
             _invalid()
         item = dict(zip(_COLUMNS, raw, strict=True))
         try:
-            if item["owner_id"] != owner:
-                _invalid()
             tid = _text(item["thread_id"], 2048, empty=False)
-            if tid in seen:
+            current = (_text(item["matching_date"], 128, empty=False), tid)
+            # Ordering and the continuation comparison both use PostgreSQL's
+            # collation. Python string ordering can disagree for valid keys.
+            if item["owner_id"] != owner or tid in seen or current == after:
                 _invalid()
             seen.add(tid)
-            if item["summary_id"] is None:
-                if index < limit:
-                    reasons.add("missing_summary")
-                continue
-            if item["summary_id"] != tid:
-                _invalid()
-            if item["snippet"] is None:
-                item["snippet"] = ""
-            for key in (
-                "subject",
-                "date_first",
-                "date_last",
-                "snippet",
-                "participants",
-            ):
-                _text(item[key], MAX_RESPONSE_BYTES)
-            if (
-                len(item["snippet"]) > 500
-                or type(item["message_count"]) is not int
-                or item["message_count"] < 0
-            ):
-                _invalid()
-            participants = json.loads(item["participants"])
-            if type(participants) is not list:
-                _invalid()
-            for participant in participants:
-                _text(participant, MAX_RESPONSE_BYTES)
+            entry = _entry(item)
         except (ValueError, TypeError, UnicodeError, RecursionError):
             _invalid()
         if index >= limit:
             continue
-        entry = {
-            key: item[key]
-            for key in (
-                "thread_id",
-                "subject",
-                "message_count",
-                "date_first",
-                "date_last",
-                "snippet",
-            )
-        }
-        entry.update(participants=participants, cite_ref=tid)
-        encoded = json.dumps(entry, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if size + len(encoded) > MAX_RESPONSE_BYTES - 4096:
-            reasons.add("response_bytes")
-            break
-        size += len(encoded)
-        output.append(entry)
-    if not output and reasons:
-        raise RuntimeError("Metadata query could not complete within its limits.")
-    response = dict(
-        results=output,
-        coverage=dict(
-            selection_complete=not reasons,
-            returned_threads=len(output),
-            limit=limit,
-            reasons=sorted(reasons),
-        ),
-    )
-    if (
-        len(json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8"))
-        > MAX_RESPONSE_BYTES
-    ):
-        raise RuntimeError("Metadata query could not complete within its limits.")
-    return response
+        if entry is not None:
+            encoded = json.dumps(entry, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            if size + len(encoded) > MAX_RESPONSE_BYTES - reserve:
+                reasons.add("response_bytes")
+                break
+            size += len(encoded)
+            output.append(entry)
+        else:
+            missing.append(tid)
+            reasons.add("missing_summary")
+        scanned += 1
+        position = current
+    exhausted = result.complete and len(result.rows) <= limit and "response_bytes" not in reasons
+    gaps = prior_gaps | ({"missing_summary"} if missing else set())
+    page_complete = not (reasons - {"result_limit"})
+    inventory_complete = exhausted and not gaps
+    response = dict(results=output, coverage=dict(
+        selection_complete=inventory_complete, page_complete=page_complete,
+        inventory_complete=inventory_complete, consistency="live_best_effort",
+        returned_threads=len(output), scanned_threads=scanned, limit=limit,
+        missing_summary_threads=missing, reasons=sorted(reasons | gaps),
+    ))
+    return response, None if exhausted else position, gaps
 
 
 class RunMetadataService:
     def __init__(self, capabilities, gateway):
         self.capabilities, self.gateway = capabilities, gateway
+        self._cursor_key = secrets.token_bytes(32)
 
     async def authorize(self, token):
         return await _drain(
@@ -249,6 +279,7 @@ class RunMetadataService:
         has_attachment=None,
         order_by="date_desc",
         limit=20,
+        cursor=None,
     ):
         deadline = tool_deadline()
         async with asyncio.timeout_at(deadline):
@@ -263,6 +294,8 @@ class RunMetadataService:
             order_by,
             limit,
         )
+        scope = _scope(lease.owner_id, (sender, subject_contains, date_from, date_to, label, has_attachment, order_by))
+        after, gaps = _decode_cursor(cursor, self._cursor_key, scope)
         statement = _statement(
             lease.owner_id,
             sender,
@@ -273,6 +306,7 @@ class RunMetadataService:
             has_attachment,
             order_by,
             limit,
+            after,
         )
 
         async def check():
@@ -290,7 +324,12 @@ class RunMetadataService:
         async def execute():
             async with asyncio.timeout_at(deadline):
                 result = await self.gateway.query(lease.owner_id, statement)
-                return _format(result, lease.owner_id, limit)
+                response, position, pending_gaps = _format(result, lease.owner_id, limit, after, gaps)
+                response["next_cursor"] = (_encode_cursor(self._cursor_key, scope, position, pending_gaps)
+                                           if position is not None else None)
+                if len(json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8")) > MAX_RESPONSE_BYTES:
+                    raise RuntimeError("Metadata query could not complete within its limits.")
+                return response
 
         work = asyncio.create_task(execute())
         watcher = asyncio.create_task(watch())

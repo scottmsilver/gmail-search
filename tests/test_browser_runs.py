@@ -563,3 +563,40 @@ async def test_post_tool_answer_replaces_superseded_pre_tool_draft(bundle):
     assert state['answer'] == 'Final answer after reading thread [ref:t1]'
     await bundle.runs.close()
 
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('uses_tool',[False,True])
+async def test_runner_followup_replaces_draft_and_preserves_new_message_fragments(bundle,uses_tool):
+    bundle.backend.complete=False
+    run=await bundle.runs.start('alice','conversation','question')
+    await wait_state(bundle,run,'running')
+    token=capabilities_of(bundle).issue(run,audience='events',operations=['append']).secret
+    append=lambda event:bundle.runs.events.append(token,event)
+    append({'type':'text','text':'42'})
+    append({'type':'status','state':'runner_followup'})
+    if uses_tool:
+        append({'type':'tool_start','name':'mail_get_thread_batch','args':{}})
+    append({'type':'text','text':'4'})
+    append({'type':'text_delta','text':'2'})
+    append({'type':'text','text':'2'})
+    append({'type':'status','state':'runner_completed'})
+    state=await wait_state(bundle,run,'completed')
+    assert state['answer']=='42'
+    assert bundle.saved==[('alice','conversation',run,'42')]
+    await bundle.runs.close()
+
+
+@pytest.mark.asyncio
+async def test_runner_followup_without_new_answer_does_not_publish_old_draft(bundle):
+    bundle.backend.complete=False
+    run=await bundle.runs.start('alice','conversation','question')
+    await wait_state(bundle,run,'running')
+    token=capabilities_of(bundle).issue(run,audience='events',operations=['append']).secret
+    for event in ({'type':'text','text':'Superseded draft'},
+                  {'type':'status','state':'runner_followup'},
+                  {'type':'status','state':'runner_completed'}):
+        bundle.runs.events.append(token,event)
+    state=await wait_state(bundle,run,'failed')
+    assert state['answer']=='' and bundle.saved==[]
+    await bundle.runs.close()
+

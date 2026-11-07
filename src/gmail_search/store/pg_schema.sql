@@ -114,6 +114,10 @@ CREATE TABLE IF NOT EXISTS attachments (
 -- size_bytes on a non-ok row is Gmail's declared size.
 ALTER TABLE attachments ADD COLUMN IF NOT EXISTS fetch_status TEXT NOT NULL DEFAULT 'ok';
 
+-- Generated visual descriptions are not verbatim OCR transcription. Keep the
+-- existing BM25 indexes on extracted_text; captions enter semantic embeddings.
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS image_description TEXT;
+
 -- Image-embedding outcome (issue #12). The embed pass used to select
 -- images purely by "no embedding row yet", so a file Gemini rejects with
 -- a 400 was resubmitted on every pass forever (~3,000 wasted calls/day

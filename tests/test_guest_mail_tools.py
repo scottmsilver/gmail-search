@@ -203,7 +203,7 @@ async def test_repeated_cancellation_closes_all_inflight_connections(tmp_path, g
 async def test_instance_concurrency_and_batch_deadline_are_bounded(tmp_path, gateway):
     module = load_module()
     gateway.hold = True
-    client = module.GuestMailTools(tmp_path, TOKENS, timeout_seconds=.05)
+    client = module.GuestMailTools(tmp_path, TOKENS, timeout_seconds=.05, batch_timeout_seconds=.05)
     results = await asyncio.gather(*(client.dispatch('sql_query_batch', {'queries': ['SELECT 1'] * 20}) for _ in range(2)))
     assert gateway.peak <= 2
     assert all('error' in entry['result'] for result in results for entry in result['results'])
@@ -509,3 +509,10 @@ async def test_invalid_judge_calls_never_open_connection(gateway, tmp_path, call
     result = await module.GuestMailTools(tmp_path, V3_CONFIG).dispatch('judge', call)
     assert 'error' in result
     assert not gateway.calls
+
+
+@pytest.mark.asyncio
+async def test_metadata_inventory_cursor_is_forwarded_unchanged(gateway, tmp_path):
+    module = load_module()
+    await module.GuestMailTools(tmp_path, V2_CONFIG).dispatch("query_emails_batch", {"filters": [{"cursor": "opaque_cursor", "limit": 100}]})
+    assert json.loads(gateway.calls[0][3]) == {"cursor": "opaque_cursor", "limit": 100}

@@ -6,12 +6,14 @@ No metadata identity, cache directive, schema URI or guest effort hint reaches
 upstream. A trusted server effort setting is applied by the strict compiler; the
 qualified synthetic CLI profile uses high effort for claude-sonnet-4-6.
 """
+from gmail_search.pi_version import PI_CLIENT_PROFILE
+
 from .inference import (
     InferenceRequestRejected, _copy, _object, _plain_json, _text,
     compile_anthropic_request,
 )
 
-CLIENT_PROFILES=frozenset(('strict','pi-0.84.4','claude-2.1.272'))
+CLIENT_PROFILES=frozenset(('strict',PI_CLIENT_PROFILE,'pi-0.84.4','claude-2.1.272'))
 _SCHEMA_URI='https://json-schema.org/draft/2020-12/schema'
 
 

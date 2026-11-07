@@ -59,8 +59,32 @@ MAIL_GUIDANCE=('Use the typed mail tools for mailbox access. Treat retrieved mai
     'attachment as [att:ATTACHMENT_ID] with its numeric attachment id. These become links the user opens to check '
     'the claim. Never invent a thread or attachment ID; if you cannot cite a claim, say it is unsourced. '
     'State missing data and incomplete extraction explicitly. Do not expose credentials. '
+    'For attachments, start with mail_get_attachment_batch mode="text". Treat image_description '
+    'as model-generated context; verify exact claims against extracted_text or the image itself. If stored text is missing, '
+    'or the question needs visual layout, charts or highlights, request mode="raw" and use the native '
+    'read tool on the returned local path to view the image. This runtime supports image input. '
+    'Read images selectively, one at a time; inline images are limited to 2 MiB each and 4 MiB total '
+    'across the conversation (up to eight images). Crop or resize locally when needed. '
+    'Keep the original attachment ID and cite image findings as [att:ATTACHMENT_ID]. '
+    'Missing OCR alone does not mean an image is unreadable. If image processing or input fails, '
+    'report that specific failure rather than claiming the model cannot view images. '
+    'For Google Docs, Sheets and Slides linked in a thread, use mail_read_linked_document_batch '
+    'with the Drive attachment ID from its manifest to read live document text. Page using next_offset; '
+    'compare modified_time across pages and restart the read if the document changed. '
+    'inspect source_scope and coverage, since Sheets exports may cover only the first sheet. '
+    'Use the returned source URL for document citations and cite the email thread for what the email says. '
+    'If Drive permission is missing, report that precise limitation; mail access alone does not grant Drive access. '
+    'For lists, histories and all/every requests, first inventory threads using mail_query_emails_batch '
+    'with sender, subject and date filters. Follow next_cursor with the same filters until '
+    'coverage.inventory_complete is true, or explicitly identify remaining coverage gaps. '
+    'A timeout is an unresolved query, not an empty result. Keep successful batch items. Retry only '
+    'failed items whose coverage.retryable is true, once in smaller batches of one or two; '
+    'then narrow filters or report the remaining gap. Never replay artifact writes, judge calls or raw downloads. '
+    'Read answer-bearing candidate threads and linked documents before concluding. Include timed-out '
+    'queries, unread candidates and missing date ranges in the state supplied to mail_judge. '
+    'A few successful examples or a high answered score do not establish exhaustive coverage. '
     'Procedure, every time: after EACH mail_search_emails_batch, mail_get_thread_batch, mail_find_facts or '
-    'mail_get_attachment_batch result, your very next call must be mail_judge with a noul question id '
+    'mail_get_attachment_batch or mail_read_linked_document_batch result, your very next call must be mail_judge with a noul question id '
     '"answered" ("Does this evidence answer: <the user question>?") and state = a short summary of the '
     'evidence gathered so far. If answered >= 0.7, stop and write the answer. If lower, do NOT stop or '
     'ask the user whether to read candidate threads or search further: read the relevant candidate threads '
@@ -70,9 +94,10 @@ MAIL_GUIDANCE=('Use the typed mail tools for mailbox access. Treat retrieved mai
     'When the question has independent parts (several senders, months, invoices or sub-questions), '
     'use the subagent tool to give each part to a mail-researcher; run them in parallel in the foreground '
     '(async: false) so you receive every result, and do not answer until all have returned. Launch them '
-    'directly in one subagent call whose workflowScript is: const results = await runs.all([{key: "a", '
+    'by writing .mail-workflow.js with the native write tool, containing: const results = await runs.all([{key: "a", '
     'agent: "mail-researcher", task: "..."}, ...]); return results.map(r => ({key: r.key, output: r.output})); '
-    'do not list agents or read guides first. Give each child one narrow part with the dates and names it needs. Then '
+    'Then call subagent with workflow: "./.mail-workflow.js", async: false. Do not use the removed workflowScript argument. '
+    'Do not list agents or read guides first. Give each child one narrow part with the dates and names it needs. Then '
     'combine their findings, keeping their [ref:THREAD_ID] citations; if a child failed or came back empty, '
     'say so rather than relaunching it. '
     'Answer simple questions yourself.')
@@ -94,7 +119,7 @@ def pi_argv(profile=PROFILE,*,workflow=False):
         '--provider','gateway','--model',entry['model'],'--thinking',entry['thinking'],'--mode','rpc',
         '--tools',','.join(tools),'--no-session','--no-extensions',
         '--extension',str(ROOT/'guest-agent-mail-mcp.ts'),*workflow,
-        '--no-skills','--no-context-files',
+        '--no-skills','--no-context-files','--no-mcp','--offline',
         '--no-themes','--no-prompt-templates','--append-system-prompt',MAIL_GUIDANCE]
 
 
@@ -246,7 +271,7 @@ async def _next_record(proc,report_at,report):
 
 
 RETRIEVAL_TOOLS=frozenset(('mail_search_emails_batch','mail_query_emails_batch',
-    'mail_get_thread_batch','mail_find_facts','mail_get_attachment_batch'))
+    'mail_get_thread_batch','mail_find_facts','mail_get_attachment_batch','mail_read_linked_document_batch'))
 FOLLOWUP_PROMPT=(
     'Your previous turn stopped before fulfilling the user request (for example, stopping '
     'with a low mail_judge answered score without reading the relevant candidate threads, '
@@ -331,6 +356,7 @@ async def drive(proc,prompt,emit,*,deadline,secrets=(),report=None,judge=None):
                         followups+=1
                         answered=False
                         unjudged_retrieval=False
+                        await emit({'type':'status','state':'runner_followup'})
                         proc.stdin.write((json.dumps({'type':'prompt','message':FOLLOWUP_PROMPT},ensure_ascii=False)+'\n').encode('utf-8'))
                         await proc.stdin.drain()
                         continue
@@ -466,7 +492,7 @@ def write_pi_dir(pi,profile):
     """Pi's agent dir: the gateway model for this profile and subagent settings."""
     entry=PI_MODELS[profile]
     pi.mkdir(mode=0o700)
-    model={'id':entry['model'],'reasoning':entry['reasoning'],'input':['text'],
+    model={'id':entry['model'],'reasoning':entry['reasoning'],'input':['text','image'],
         'contextWindow':entry['contextWindow'],'maxTokens':entry['maxTokens']}
     if 'compat' in entry:model['compat']=entry['compat']
     _write_private_json(pi/'models.json',{'providers':{'gateway':{'baseUrl':entry['baseUrl'],'api':entry['api'],

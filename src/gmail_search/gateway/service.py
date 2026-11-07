@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from .capabilities import Capabilities
 from .database import QueryGateway, QueryResult
 from .schema import ANALYTICAL_SCHEMA
+from .tool_deadline import tool_deadline
 
 
 async def _drain(awaitable):
@@ -44,6 +45,10 @@ class RunQueryService:
             await self._authorize(token, 'query')
 
     async def query(self, token, query: str) -> QueryResult:
+        async with asyncio.timeout_at(tool_deadline()):
+            return await self._query(token, query)
+
+    async def _query(self, token, query: str) -> QueryResult:
         lease = await self._authorize(token, 'query')
         run = asyncio.create_task(self.gateway.query(lease.owner_id, query))
         watch = asyncio.create_task(self._watch(token))
@@ -64,5 +69,6 @@ class RunQueryService:
         return result
 
     async def schema(self, token) -> Mapping[str, Mapping[str, str]]:
-        await self._authorize(token, 'schema')
+        async with asyncio.timeout_at(tool_deadline()):
+            await self._authorize(token, 'schema')
         return ANALYTICAL_SCHEMA

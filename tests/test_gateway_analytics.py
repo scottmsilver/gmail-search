@@ -7,6 +7,12 @@ from gmail_search.gateway.analytics import QueryRejected, compile_query
 from gmail_search.gateway.schema import ANALYTICAL_SCHEMA
 
 
+@pytest.mark.parametrize('operator', ['LIKE', 'ILIKE', '~', '~*'])
+def test_generated_image_descriptions_cannot_trigger_mailbox_text_scans(operator):
+    with pytest.raises(QueryRejected):
+        compile_query(f"SELECT id FROM attachments WHERE image_description {operator} '%floor plan%'")
+
+
 def test_parameterizes_literals_and_qualifies_relations():
     result = compile_query("SELECT m.id, m.subject FROM messages m WHERE m.subject = 'private' ORDER BY m.id LIMIT 10")
     assert '"public"."messages"' in result.sql

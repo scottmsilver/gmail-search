@@ -16,13 +16,12 @@ EXPECTED_DIRTY = frozenset({
     'tests/test_bm25_deleted_statistics.py',
 })
 
-# Every daemon runs pg_schema.sql against the live database at boot
-# (store/db.py:_init_db_pg). This is the blob of main's copy whose statements
-# were checked against the live catalog on 2026-09-25: the one index main adds
-# (idx_messages_thread) already exists and the tenant_isolation policies are
-# already scoped to gmail_search_reader and gmail_analyst, so starting main's
-# daemons creates nothing new. A different blob needs that review again.
-REVIEWED_SCHEMA_BLOB = 'd3cef4aadf4799ad2eb57a539038b1b0ad38a6e2'
+# Every daemon runs pg_schema.sql at boot (store/db.py:_init_db_pg).
+# Reviewed 2026-11-07 against the preceding deployed blob: the only schema
+# addition is nullable attachments.image_description via ADD COLUMN IF NOT
+# EXISTS. No index rebuild, policy change, or destructive migration. Rollout
+# grants the new column to existing analytical reader roles before activation.
+REVIEWED_SCHEMA_BLOB = 'cc5116ec35b38c1b9b02fbd92c5c052cbc1fc2b2'
 SCHEMA_PATH = 'src/gmail_search/store/pg_schema.sql'
 
 # public-web runs `next` out of the production checkout's node_modules, so a

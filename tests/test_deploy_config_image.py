@@ -64,3 +64,10 @@ def test_inputs_that_do_not_match_the_manifest_are_refused(tmp_path):
 def test_building_without_seeded_inputs_says_how_to_seed(tmp_path):
     with pytest.raises(image.ImageError, match='--seed-image-inputs'):
         image.stage_root(REPO, tmp_path / 'cache', tmp_path / 'root')
+
+
+def test_current_deploy_inputs_pin_the_upgraded_pi_runtime():
+    manifest = json.loads((REPO / image.MANIFEST).read_text())
+    assert manifest['pi_version'] == '1.5.0'
+    assert manifest['status'] == 'candidate-not-vm-qualified'
+    assert 'qualified_image_sha256' not in manifest

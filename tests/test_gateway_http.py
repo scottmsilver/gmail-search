@@ -11,6 +11,23 @@ database = database_fixture
 
 
 @pytest.mark.asyncio
+async def test_sql_route_refuses_publication_past_outer_tool_margin(tmp_path,monkeypatch):
+    from gmail_search.gateway.database import QueryResult
+    from gmail_search.gateway import tool_deadline
+
+    class ReadyGateway:
+        async def query(self,owner,query):return QueryResult(('value',),((1,),),True)
+
+    service,_,_,_,token=scoped(tmp_path,ReadyGateway())
+    monkeypatch.setattr(tool_deadline,'publication_deadline',lambda:asyncio.get_running_loop().time()-1)
+    app=create_gateway_app(service)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://gateway') as client:
+        response=await client.post('/v1/sql',headers={'authorization':'Bearer '+token.secret},json={'query':'SELECT 1'})
+    assert response.status_code==504
+    assert response.json()=={'detail':'Query deadline exceeded'}
+
+
+@pytest.mark.asyncio
 async def test_http_gateway_derives_owner_and_refuses_override(database, tmp_path):
     _, (alice, bob) = database
     service, _, capabilities, _, token = scoped(tmp_path, gateway(database), alice)

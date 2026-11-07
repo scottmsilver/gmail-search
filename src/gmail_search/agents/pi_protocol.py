@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 RESPONSE_CLIP_CHARS = 4000
 
-_PI_ISOLATION_FLAGS = ("--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates")
+_PI_ISOLATION_FLAGS = ("--no-mcp", "--offline", "--no-extensions", "--no-skills", "--no-context-files", "--no-prompt-templates")
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 

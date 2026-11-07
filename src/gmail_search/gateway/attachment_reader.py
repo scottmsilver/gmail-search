@@ -17,6 +17,7 @@ from .retrieval import _drain
 _ID=re.compile(r'[A-Za-z0-9_-]{1,256}\Z',re.ASCII)
 _MAX_ID=9223372036854775807
 _MAX_OFFSET=2147483646
+MAX_IMAGE_DESCRIPTION_CHARS=4000
 METADATA_COLUMNS=('owner_id','attachment_id','message_id','thread_id','filename',
                   'mime_type','size_bytes','fetch_status','text_chars')
 _SELECT=('pg_catalog.substr(a.user_id, 1, 2049) AS owner_id, a.id AS attachment_id, '
@@ -60,6 +61,7 @@ class AttachmentTextPage:
     page_complete: bool
     stored_text_complete: bool
     pagination_limited: bool
+    image_description: str | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +130,18 @@ def _result(value,columns,max_rows):
     return value
 
 
+def _image_description(value):
+    if value is None:
+        return None
+    if type(value) is not str or len(value)>MAX_IMAGE_DESCRIPTION_CHARS or '\x00' in value:
+        raise AttachmentReadUnavailable()
+    try:
+        value.encode('utf-8')
+    except UnicodeError:
+        raise AttachmentReadUnavailable() from None
+    return value
+
+
 class OwnerAttachmentReader:
     def __init__(self,gateway):
         self.gateway=gateway
@@ -191,21 +205,23 @@ class OwnerAttachmentReader:
         if (type(offset) is not int or not 0<=offset<=_MAX_OFFSET
                 or type(limit) is not int or not 1<=limit<=100000):
             raise ValueError('Invalid attachment text page')
-        query=(f'SELECT {_SELECT}, pg_catalog.substr(a.extracted_text, {offset+1}, {limit}) AS text_page'
+        query=(f'SELECT {_SELECT}, pg_catalog.substr(a.extracted_text, {offset+1}, {limit}) AS text_page, '
+               f'pg_catalog.substr(a.image_description, 1, {MAX_IMAGE_DESCRIPTION_CHARS+1}) AS image_description'
                f'{_FROM}WHERE a.id = {attachment_id} LIMIT 2')
         def decode(value):
-            result=_result(value,METADATA_COLUMNS+('text_page',),2)
+            result=_result(value,METADATA_COLUMNS+('text_page','image_description'),2)
             if not result.complete or len(result.rows)!=1:
                 raise AttachmentReadUnavailable()
-            metadata=_metadata(result.rows[0][:-1],owner_id)
+            metadata=_metadata(result.rows[0][:-2],owner_id)
             if metadata.attachment_id!=attachment_id:
                 raise AttachmentReadUnavailable()
-            text=result.rows[0][-1]
+            text=result.rows[0][-2]
+            description=_image_description(result.rows[0][-1])
             total=metadata.text_chars
             if total is None:
                 if text is not None:
                     raise AttachmentReadUnavailable()
-                return AttachmentTextPage(metadata,None,offset,limit,None,None,False,False,False)
+                return AttachmentTextPage(metadata,None,offset,limit,None,None,False,False,False,description)
             expected=min(limit,max(0,total-offset))
             if type(text) is not str or len(text)!=expected:
                 raise AttachmentReadUnavailable()
@@ -218,7 +234,7 @@ class OwnerAttachmentReader:
             more=end<total
             limited=more and end>_MAX_OFFSET
             return AttachmentTextPage(metadata,text,offset,limit,total,
-                end if more and not limited else None,True,offset==0 and not more,limited)
+                end if more and not limited else None,True,offset==0 and not more,limited,description)
         return await self._read(owner_id,query,decode,deadline=deadline,check_active=check_active)
 
     async def list_for_thread(self,owner_id,thread_id,*,after_attachment_id=0,limit=100,deadline,check_active):

@@ -10,6 +10,9 @@ fills that gap.
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
 
 from gmail_search.config import load_config
 from gmail_search.store.db import get_connection, init_db
@@ -249,6 +252,55 @@ def test_api_attachment_text_missing_returns_404(db_backend, tmp_path):
 
     resp = client.get("/api/attachment/99999/text")
     assert resp.status_code == 404
+
+
+def test_api_cached_empty_image_text_returns_description_without_extraction(db_backend, tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from gmail_search.server import create_app
+
+    db_path = db_backend["db_path"]
+    raw = tmp_path / "image.png"
+    raw.write_bytes(b"synthetic image bytes")
+    with get_connection(db_path) as conn:
+        att_id = _seed_attachment(conn, raw, "image/png")
+        conn.execute("UPDATE attachments SET extracted_text = '', image_description = %s WHERE id = %s", ("A blue chart.", att_id))
+    extraction = MagicMock()
+    monkeypatch.setattr("gmail_search.server.extract_attachment_on_demand", extraction)
+    app = create_app(db_path=db_path, data_dir=tmp_path, config=load_config(data_dir=tmp_path))
+
+    response = TestClient(app).get(f"/api/attachment/{att_id}/text")
+
+    assert response.status_code == 200
+    assert response.json()["extracted_text"] == ""
+    assert response.json()["image_description"] == "A blue chart."
+    extraction.assert_not_called()
+
+
+@pytest.mark.parametrize("text", ["TOTAL $42", ""])
+def test_api_image_ocr_returns_fresh_transcription_and_description_separately(db_backend, tmp_path, monkeypatch, text):
+    from fastapi.testclient import TestClient
+
+    from gmail_search.extract import ExtractResult
+    from gmail_search.server import create_app
+
+    db_path = db_backend["db_path"]
+    raw = tmp_path / "image.png"
+    raw.write_bytes(b"synthetic image bytes")
+    with get_connection(db_path) as conn:
+        att_id = _seed_attachment(conn, raw, "image/png")
+    extraction = MagicMock(return_value=ExtractResult(text=text, description="A receipt.", images=[raw]))
+    monkeypatch.setattr("gmail_search.extract.dispatch", extraction)
+    app = create_app(db_path=db_path, data_dir=tmp_path, config=load_config(data_dir=tmp_path))
+    client = TestClient(app)
+
+    response = client.get(f"/api/attachment/{att_id}/text")
+
+    assert response.status_code == 200
+    assert response.json()["extracted_text"] == text
+    assert response.json()["image_description"] == "A receipt."
+    assert client.get(f"/api/attachment/{att_id}/text").json()["image_description"] == "A receipt."
+    assert extraction.call_count == 1
 
 
 # ─── /api/attachment/<id>/render_pages ──────────────────────────────────

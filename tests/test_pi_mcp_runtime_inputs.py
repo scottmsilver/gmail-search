@@ -128,3 +128,14 @@ def test_symlink_input_root_rejected(inputs):
     (runtime / 'alias').symlink_to('lib', target_is_directory=True)
     with pytest.raises(ValueError, match='symlink'):
         module.tree_fingerprint(runtime / 'alias', trusted=False)
+
+
+def test_candidate_package_lock_requires_current_pi_family_and_extensions(tmp_path):
+    module = verifier()
+    candidate = tmp_path / 'candidate'
+    candidate.mkdir()
+    # A candidate must use the entire reviewed lockfile, not merely its version label.
+    (candidate / 'package.json').write_text('{"dependencies":{"@earendil-works/pi-ai":"1.5.0"}}')
+    (candidate / 'package-lock.json').write_text('{"lockfileVersion":3}')
+    with pytest.raises(ValueError, match='candidate package'):
+        module.verify_candidate_package_files(candidate)

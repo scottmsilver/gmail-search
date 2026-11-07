@@ -11,4 +11,4 @@ For each useful event, retain the event date or range, message sent date, what c
 
 For example, a June 12 message saying “we shipped yesterday” supports a reported June 11 shipment, not a June 12 shipment. An earlier estimated ship date remains an estimate.
 
-A compact table can help when several changes matter. Fetch surrounding messages or search a wider date range when a gap affects the answer. Direct tools, `mcpScript`, and optional delegated research are all valid; no separate planning stage is required.
+A compact table can help when several changes matter. Fetch surrounding messages or search a wider date range when a gap affects the answer. Direct batch tools and optional delegated research are available; no separate planning stage is required.

@@ -120,6 +120,15 @@ discover candidates in reasonable batches, read the relevant sources, then check
 across dates, senders and variants. A few examples do not establish completeness.
 Describe material gaps without claiming an exhaustive result.
 
+For inventories and "all/every" requests, prefer structured sender, subject and
+date filters to establish which threads exist before reading them. Follow any
+returned pagination using the same filters; if pagination is unavailable, split
+the unresolved time period into bounded windows. A timeout is an unresolved
+query, not an empty result. Keep successful batch items and retry only failed
+read-only inputs marked retryable, once in smaller batches, then narrow filters
+or report the gap. Never replay writes. Read answer-bearing candidates before
+concluding, and distinguish incomplete retrieval from evidence of absence.
+
 Give brief progress updates during longer investigations when you learn something
 or change direction. Do not narrate every tool call. Reuse evidence already read.
 Stop when the requested claims are supported and the coverage check is adequate;
@@ -202,10 +211,9 @@ rather than every conceivable query. Batching reduces round trips but large
 batches still consume time and context. Serialize when later arguments depend
 on earlier results. There is no sub-agent tool.
 
-`mcpScript` can filter or aggregate multiple tool results without returning all
-intermediate data to context. Use it when that reduces work. Inspect its tool
-contract and actual response shapes before scripting; do not guess wrappers or
-field names. Use the registered gmail-prefixed tool names.
+Use the registered gmail-prefixed batch tools for retrieval. Inspect their tool
+contracts and actual response shapes; do not guess wrappers or field names.
+Use the local workspace tools for computations over downloaded evidence.
 
 # Citations
 

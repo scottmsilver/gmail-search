@@ -25,8 +25,11 @@ Read-only inspection on 2026-09-15 found one disposable synthetic directory,
 configured production worker SSH alias. This is not a comprehensive infrastructure
 inventory. Its `microvm` staging directory has the base Firecracker, jailer,
 kernel and rootfs assets; it does **not** contain `agent-full.squashfs`. The
-qualified image (Pi and Claude Code runners, dispatched by `guest_agent.py`) is SHA-256
-`9d0d9a5f826bd8964ae16aba4804efffb3b5cfdeedaaa8e1087b462805f8653c`.
+built candidate image (Pi and Claude Code runners, dispatched by `guest_agent.py`) is SHA-256
+`d885fd70564b1a161ccb673068f3a55fe418d24817437c2be6dfc2c77a1dbe1f`.
+PI 1.5.0 has passed local synthetic RPC/MCP/subagent/image checks; jailed VM
+qualification remains required before rollout. This source pin does not change
+the active deployed image.
 A separately provisioned persistent VM and a verified export of that existing
 runtime image remain deployment prerequisites. Do not relabel the disposable VM
 or copy its disk, home, temporary identity keys, or qualification services.

@@ -53,7 +53,7 @@ class QueryRejected(ValueError):
 # owner's mail (seconds, past the tool deadline); the BM25 search tool answers
 # the same question from an index in milliseconds. Subject stays allowed: it
 # is short, and the gateway's own query_emails_batch filters on it.
-_FULL_TEXT_COLUMNS = frozenset({'body_text', 'extracted_text', 'text',
+_FULL_TEXT_COLUMNS = frozenset({'body_text', 'extracted_text', 'image_description', 'text',
                                 'chunk_text', 'summary', 'snippet'})
 _PATTERN_OPERATORS = frozenset({'~~', '~~*', '!~~', '!~~*', '~', '~*', '!~', '!~*'})
 

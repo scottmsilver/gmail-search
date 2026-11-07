@@ -186,9 +186,39 @@ def _schema(value):
     return output
 
 
+class ImageBudget:
+    """Validate inline envelopes without image decoding or remote fetches."""
+
+    def __init__(self):
+        self.count = self.bytes = 0
+
+    def validate(self, media_type, data):
+        if type(media_type) is not str or media_type not in ('image/png', 'image/jpeg', 'image/gif', 'image/webp'):
+            _reject()
+        _text(data, 4 * ((MAX_IMAGE_BYTES + 2) // 3), empty=False)
+        try:
+            decoded = base64.b64decode(data, validate=True)
+        except (ValueError, binascii.Error):
+            _reject()
+        self.count += 1
+        self.bytes += len(decoded)
+        if self.count > MAX_IMAGES or len(decoded) > MAX_IMAGE_BYTES or self.bytes > MAX_TOTAL_IMAGE_BYTES:
+            _reject()
+        signatures = {
+            'image/png': decoded.startswith(b'\x89PNG\r\n\x1a\n'),
+            'image/jpeg': decoded.startswith(b'\xff\xd8\xff'),
+            'image/gif': decoded.startswith((b'GIF87a', b'GIF89a')),
+            'image/webp': decoded.startswith(b'RIFF') and decoded[8:12] == b'WEBP',
+        }
+        if not signatures[media_type]:
+            _reject()
+        return base64.b64encode(decoded).decode('ascii')
+
+
 class _Normalizer:
     def __init__(self):
-        self.blocks = self.images = self.image_bytes = 0
+        self.blocks = 0
+        self.image_budget = ImageBudget()
 
     def content(self, value, role, *, tool_result=False):
         if type(value) is str:
@@ -210,21 +240,8 @@ class _Normalizer:
             source = _object(value['source'], 'type media_type data')
             if source['type'] != 'base64' or source['media_type'] not in ('image/png', 'image/jpeg', 'image/gif', 'image/webp'):
                 _reject()
-            data = _text(source['data'], 4 * ((MAX_IMAGE_BYTES + 2) // 3), empty=False)
-            decoded = base64.b64decode(data, validate=True)
-            self.images += 1
-            self.image_bytes += len(decoded)
-            if self.images > MAX_IMAGES or len(decoded) > MAX_IMAGE_BYTES or self.image_bytes > MAX_TOTAL_IMAGE_BYTES:
-                _reject()
-            signatures = {
-                'image/png': decoded.startswith(b'\x89PNG\r\n\x1a\n'),
-                'image/jpeg': decoded.startswith(b'\xff\xd8\xff'),
-                'image/gif': decoded.startswith((b'GIF87a', b'GIF89a')),
-                'image/webp': decoded.startswith(b'RIFF') and decoded[8:12] == b'WEBP',
-            }
-            if not signatures[source['media_type']]:
-                _reject()
-            return {'type': kind, 'source': {'type': 'base64', 'media_type': source['media_type'], 'data': base64.b64encode(decoded).decode('ascii')}}
+            data = self.image_budget.validate(source['media_type'], source['data'])
+            return {'type': kind, 'source': {'type': 'base64', 'media_type': source['media_type'], 'data': data}}
         if kind == 'tool_use' and role == 'assistant' and not tool_result:
             _object(value, 'type id name input', 'caller')
             if type(value['input']) is not dict:

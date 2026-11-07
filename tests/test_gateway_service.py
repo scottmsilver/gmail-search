@@ -14,6 +14,37 @@ from test_gateway_database_integration import database as database_fixture, read
 database = database_fixture
 
 
+@pytest.mark.asyncio
+async def test_sql_outer_tool_deadline_cancels_and_drains_gateway(tmp_path, monkeypatch):
+    from gmail_search.gateway import service as service_module
+
+    closing, release, closed = (asyncio.Event() for _ in range(3))
+
+    class BlockingGateway:
+        async def query(self, owner, text):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closing.set()
+                await release.wait()
+                closed.set()
+
+    service, _, _, _, token = scoped(tmp_path, BlockingGateway())
+    monkeypatch.setattr(service_module, 'tool_deadline', lambda: asyncio.get_running_loop().time() + .02, raising=False)
+    task = asyncio.create_task(service.query(token.secret, 'SELECT subject FROM messages'))
+    try:
+        await asyncio.wait_for(closing.wait(), 1)
+        assert not task.done() and not closed.is_set()
+        release.set()
+        with pytest.raises(TimeoutError):
+            await task
+        assert closed.is_set()
+    finally:
+        release.set()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def scoped(tmp_path, gateway, owner='alice'):
     registry = Registry(tmp_path / 'service.sqlite', is_active=lambda _: True)
     capabilities = Capabilities(registry)

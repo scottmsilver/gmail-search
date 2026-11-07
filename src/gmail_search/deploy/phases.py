@@ -11,7 +11,7 @@ from pathlib import Path
 import shlex
 import shutil
 
-from . import image, lock, notes, plan
+from . import image, lock, notes, owner_pi, plan
 from .checkout_checks import SCHEMA_PATH
 from .config import read_env_file
 from .host import Host
@@ -90,6 +90,7 @@ def plan_phase(host: Host, main: Path, target: str, word: str, today, *, fetch=T
     return {'action': action, 'target': target_sha, 'running': running, 'runningDir': str(running_dir),
             'kinds': sorted(batch.kinds), 'manual': batch.manual, 'paths': paths,
             'release': plan.release_name(word, today, taken),
+            **({'ownerPiChanged': True} if owner.get('piChanged') else {}),
             **({'ownerRunningDir': owner['runningDir']} if owner.get('runningDir') else {})}
 
 
@@ -135,13 +136,14 @@ def _owner_plan(host: Host, main: Path, target_sha: str) -> dict:
     running = git(host, main, 'rev-parse', f'{running}^{{commit}}')
     if not is_ancestor(host, main, running, target_sha):
         return {'refuse': 'target does not contain the owner release commit'}
-    if not plan.classify_owner(git(host, main, 'diff', '--name-only', f'{running}..{target_sha}').split()):
+    paths = git(host, main, 'diff', '--name-only', f'{running}..{target_sha}').split()
+    if not plan.classify_owner(paths):
         return {'runningDir': str(running_dir)}
     schema = git(host, main, 'rev-parse', f'{target_sha}:{SCHEMA_PATH}')
     if not plan.schema_reviewed(schema, git(host, main, 'show', f'{target_sha}:{CHECKS_PATH}', check=False)):
         return {'refuse': f'{SCHEMA_PATH} at the target is not the blob its REVIEWED_SCHEMA_BLOB names; '
                           'serve runs it on the live database at boot, so review it and update that constant'}
-    return {'ship': True, 'runningDir': str(running_dir)}
+    return {'ship': True, 'runningDir': str(running_dir), 'piChanged': plan.owner_pi_changed(paths)}
 
 
 # ── package ──────────────────────────────────────────────────────────
@@ -182,6 +184,8 @@ def package_phase(host: Host, main: Path, state: State, *, dry_run: bool) -> Non
         package_owner(host, tree, owner_out, data['target'], logs)
         (owner_out / 'RELEASE').write_text(f"{data['target'][:7]}: {data['release']} {now()}\n")
         owner = {'ownerReleaseDir': str(owner_out)}
+        if data.get('ownerPiChanged'):
+            owner['ownerPi'] = owner_pi.package(host, owner_out, data['target'], logs)
     state.set(worktree=str(tree), releaseDir=str(out), **worker, **owner)
     say(f"packaged {data['release']} ({', '.join(data['kinds'])}) at {out}")
 
@@ -378,9 +382,10 @@ def activate_phase(host: Host, state: State) -> None:
             host.wait_healthy()
         if data.get('ownerReleaseDir'):
             state.set(ownerSwapped=True)
-            restart_owner(host, Path(data['ownerReleaseDir']), state.data['ownerBaseline'])
+            swap_pi = (lambda: owner_pi.activate(host, state)) if data.get('ownerPi') else None
+            restart_owner(host, Path(data['ownerReleaseDir']), state.data['ownerBaseline'], before_restart=swap_pi)
     except Exception as error:
-        restored = _rollback(host, state.data, worker_installed)
+        restored = _rollback(host, state.data, worker_installed, logs=logs)
         raise RuntimeError(f'activate failed ({error}); rollback {"succeeded" if restored else "FAILED"}') from error
     state.set(activatedAt=now(), workerInstalled=worker_installed)
     say(f"activated {data['release']}")
@@ -396,21 +401,28 @@ def owner_baseline(host: Host) -> dict:
     return before
 
 
-def restart_owner(host: Host, release: Path, before: dict) -> None:
+def restart_owner(host: Host, release: Path, before: dict, *, before_restart=None) -> None:
     """Point owner-current at `release` and restart the owner units on it,
     the watchdog held from before the swap."""
     m = owner_machine(host)
     with watchdog_held(m):
+        if before_restart is not None:
+            # Close owner API/MCP admission before replacing the shared Pi
+            # process; restart_each below restores the original healthy units.
+            host.runner.run(['systemctl', '--user', 'stop', *OWNER_UNITS])
+            before_restart()
         swap_link(host.config.owner_current, release)
         restart_each(m, before)
 
 
-def _rollback(host: Host, data: dict, worker_installed: bool) -> bool:
+def _rollback(host: Host, data: dict, worker_installed: bool, *, logs: Path | None = None) -> bool:
     """Both tracks back on their previous releases; each is tried even when
     the other fails."""
     restored = True
     if data.get('ownerSwapped'):
-        restored = _attempt(lambda: restart_owner(host, Path(data['ownerRunningDir']), data['ownerBaseline']))
+        restore_pi = (lambda: owner_pi.restore(host, data, logs)) if data.get('ownerPiSwapped') else None
+        restored = _attempt(lambda: restart_owner(host, Path(data['ownerRunningDir']), data['ownerBaseline'],
+            before_restart=restore_pi))
     if ships_invited(data):
         restored = _attempt(lambda: _rollback_invited(host, data, worker_installed)) and restored
     return restored
@@ -441,7 +453,7 @@ def _rollback_invited(host: Host, data: dict, worker_installed: bool) -> None:
 
 def rollback_phase(host: Host, state: State) -> None:
     data = state.need('runningDir', 'releaseDir')
-    if not _rollback(host, data, data.get('workerInstalled', False)):
+    if not _rollback(host, data, data.get('workerInstalled', False), logs=state.path.parent/'logs'):
         raise RuntimeError('rollback failed; see output')
     state.set(rolledBackAt=now())
     say(f"rolled back to {Path(data['runningDir']).name}")

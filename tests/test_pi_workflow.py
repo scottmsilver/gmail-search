@@ -18,7 +18,7 @@ def test_workflow_config_is_private_and_session_specific(tmp_path):
     assert config["mcpServers"]["gmail"]["bearerToken"] == "!cat /workspaces/eval-one/.session-token"
     # pi-subagents resolves mcp: selectors from the agent directory, independent
     # of the adapter's explicit config-path option.
-    assert json.loads((one.directory / "agent/mcp.json").read_text()) == config
+    assert json.loads((one.directory / "agent/mcp-adapter.json").read_text()) == config
     settings = json.loads((one.directory / "agent/settings.json").read_text())
     assert settings["subagents"]["modelScope"]["allow"] == ["inherit"]
     assert settings["subagents"]["disableBuiltins"] is True

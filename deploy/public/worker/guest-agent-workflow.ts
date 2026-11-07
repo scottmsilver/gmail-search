@@ -10,12 +10,12 @@
 // pi-subagents' own function.
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import subagents from './pi-pkgs/node_modules/pi-subagents/index.ts';
-import { computeMcpServerHash } from './pi-pkgs/node_modules/pi-subagents/src/runs/shared/mcp-direct-tool-allowlist.ts';
+import subagents from './pi-pkgs/node_modules/pi-subagents/index.js';
+import { computeMcpServerHash } from './pi-pkgs/node_modules/pi-subagents/src/runs/shared/mcp-direct-tool-allowlist.js';
 import { MAIL_SERVER, MAIL_TOOLS } from './guest-mail-server.ts';
 
 function describeMailServerForChildren(agentDir: string) {
-  writeFileSync(join(agentDir, 'mcp.json'), JSON.stringify({
+  writeFileSync(join(agentDir, 'mcp-adapter.json'), JSON.stringify({
     mcpServers: { mail: MAIL_SERVER }, settings: { toolPrefix: 'server', directTools: true },
   }), { mode: 0o600 });
   writeFileSync(join(agentDir, 'mcp-cache.json'), JSON.stringify({

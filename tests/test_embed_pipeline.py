@@ -450,3 +450,43 @@ def test_embed_error_does_not_double_the_filename(tmp_path):
     err = _read_embed_row(db_path, att_id)["embed_error"]
     assert err.startswith("pic.png: UnidentifiedImageError")
     assert err.count("pic.png") == 1
+
+
+def test_caption_and_ocr_are_embedded_after_image_embedding_already_exists(tmp_path, monkeypatch):
+    db_path, cfg, emb, att_id = _pipeline_setup(tmp_path)
+    emb.embed_image.return_value = _fake_vector()
+    run_embedding_pipeline(db_path, cfg, embedder=emb)
+    conn = get_connection(db_path)
+    conn.execute("UPDATE attachments SET extracted_text = '', image_description = %s WHERE id = %s", ("A blue line chart.", att_id))
+    conn.commit()
+    conn.close()
+    emb.reset_mock()
+    run_embedding_pipeline(db_path, cfg, embedder=emb)
+    texts = [text for call in emb.embed_texts_batch.call_args_list for text in call.args[0]]
+    assert any("Image description (generated): A blue line chart." in text for text in texts)
+    emb.embed_image.assert_not_called()
+    conn = get_connection(db_path)
+    assert embedding_exists(conn, "msg1", att_id, "attachment_description", "test-model")
+    conn.close()
+    fetched = _count_attachment_fetches(monkeypatch)
+    run_embedding_pipeline(db_path, cfg, embedder=emb)
+    assert fetched == []
+
+
+def test_caption_is_embedded_when_transcription_embedding_already_exists(tmp_path):
+    db_path, cfg, emb, att_id = _pipeline_setup(tmp_path)
+    conn = get_connection(db_path)
+    conn.execute("UPDATE attachments SET extracted_text = 'TOTAL $42' WHERE id = %s", (att_id,))
+    conn.commit()
+    conn.close()
+    emb.embed_image.return_value = _fake_vector()
+    run_embedding_pipeline(db_path, cfg, embedder=emb)
+    conn = get_connection(db_path)
+    conn.execute("UPDATE attachments SET image_description = %s WHERE id = %s", ("A receipt on a wooden table.", att_id))
+    conn.commit()
+    conn.close()
+    emb.reset_mock()
+    run_embedding_pipeline(db_path, cfg, embedder=emb)
+    assert emb.embed_texts_batch.call_count == 1
+    assert "Image description (generated): A receipt on a wooden table." in emb.embed_texts_batch.call_args.args[0][0]
+    emb.embed_image.assert_not_called()

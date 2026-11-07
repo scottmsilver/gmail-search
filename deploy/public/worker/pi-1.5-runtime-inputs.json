@@ -1,0 +1,29 @@
+{
+  "format": "sha256-tree-v1",
+  "status": "candidate-not-vm-qualified",
+  "pi_version": "1.5.0",
+  "base_qualified_image_sha256": "478461755f2f344572bb0784685205fb173795bb5e3acae6fe523fb73dc62bbc",
+  "provenance": "Fresh npm ci --ignore-scripts from reviewed PI lock, with verified historical Node/Claude; actual normalized tree fingerprints. Synthetic RPC/MCP/subagent/image qualification is separate from jailed VM qualification.",
+  "trees": {
+    "bin": {
+      "sha256": "2802f46cfeca807c562afc998cb3183cbc59390b55b76eff2e5dcb79f148b88b",
+      "entries": 3
+    },
+    "lib": {
+      "sha256": "fb0d82e6545f504132265bb1cb4dd85ef348ebf405294127c6fc824c2723f4dd",
+      "entries": 23289
+    },
+    "node_modules": {
+      "sha256": "9651961ecbb57d34c07d1cbaf97f1f2e23db132e9035b25efba599ce28bfe44b",
+      "entries": 21959
+    },
+    "package.json": {
+      "sha256": "5cd0a019f6162ad21fc7c9883afb3dcb2049df2ab05a59bbc424ba4ba9d81869",
+      "entries": 1
+    },
+    "package-lock.json": {
+      "sha256": "cbe2b94eaddc2a2361b20121eba609fb75b9337e09be0656e43357edd9d40b45",
+      "entries": 1
+    }
+  }
+}

@@ -205,3 +205,23 @@ def test_16bit_grayscale_is_scaled_not_clipped(tmp_path):
     assert out.getpixel((0, 0)) == 255
     assert out.getpixel((1, 1)) == 0
     assert 120 <= out.getpixel((5, 5)) <= 136
+
+
+def test_attachment_embedding_separates_transcription_and_visual_description():
+    from gmail_search.embed.client import format_attachment_text
+    text = format_attachment_text("receipt.png", "Lunch", "TOTAL $42", "A restaurant receipt on a wooden table.")
+    assert "Transcription: TOTAL $42" in text
+    assert "Image description (generated): A restaurant receipt on a wooden table." in text
+
+
+def test_attachment_embedding_can_describe_an_image_without_visible_text():
+    from gmail_search.embed.client import format_attachment_text
+    text = format_attachment_text("chart.png", "Trend", None, "A rising blue line chart.")
+    assert "Image description (generated): A rising blue line chart." in text
+    assert "None" not in text
+
+
+def test_description_embedding_snippet_starts_with_generated_provenance():
+    from gmail_search.embed.client import format_attachment_text
+    text = format_attachment_text("x"*500, "y"*500, None, "A blue chart.")
+    assert text.startswith("Image description (generated): A blue chart.")
