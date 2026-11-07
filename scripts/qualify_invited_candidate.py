@@ -23,6 +23,7 @@ HOST = '127.0.0.1'
 BROWSER_PORT = 8091
 GATEWAY_PORT = 8092
 GWS_VERSION = json.loads((Path(__file__).parents[1] / 'deploy/public/worker/gws-runtime-input.json').read_text())['version']
+GWS_BINARY = '/tmp/runtime/gws'
 SHELL_COMMAND = """python3 -c 'import json; print(json.load(open("/tmp/runtime/lib/pi-coding-agent/package.json"))["version"]); print(6*7)'"""
 SHELL_QUESTION = (
     'Deployment verification: use the native bash tool to execute exactly this command, '
@@ -57,11 +58,11 @@ def document_command(document_id):
     # diagnostics stay captured inside the VM, including on qualification failure.
     source = """import json, subprocess
 try:
-    version_result = subprocess.run(['gws', '--version'], capture_output=True, text=True, check=True)
+    version_result = subprocess.run([EXPECTED_GWS_BINARY, '--version'], capture_output=True, text=True, check=True)
     version = version_result.stdout.splitlines()[0].strip()
     assert version == 'gws ' + EXPECTED_VERSION
     params = json.dumps({'documentId': EXPECTED_DOCUMENT, 'includeTabsContent': True})
-    result = subprocess.run(['gws', 'docs', 'documents', 'get', '--params', params], capture_output=True, text=True, check=True)
+    result = subprocess.run([EXPECTED_GWS_BINARY, 'docs', 'documents', 'get', '--params', params], capture_output=True, text=True, check=True)
     document = json.loads(result.stdout)
     assert document.get('documentId') == EXPECTED_DOCUMENT
     pending, chars = [document], 0
@@ -78,7 +79,7 @@ try:
     print('GWS_DOCUMENT_PROOF ' + json.dumps({'document_id': EXPECTED_DOCUMENT, 'chars': chars, 'gws_version': EXPECTED_VERSION}))
 except Exception:
     raise SystemExit('Native GWS qualification failed.') from None
-""".replace('EXPECTED_VERSION', repr(GWS_VERSION)).replace('EXPECTED_DOCUMENT', repr(document_id))
+""".replace('EXPECTED_VERSION', repr(GWS_VERSION)).replace('EXPECTED_DOCUMENT', repr(document_id)).replace('EXPECTED_GWS_BINARY', repr(GWS_BINARY))
     return "python3 - <<'PY'\n" + source + 'PY'
 
 

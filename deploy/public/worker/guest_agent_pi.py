@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed, guest-only Pi RPC entrypoint. No host commands or provider credentials.
+"""Fixed guest-only Pi RPC entrypoint with mail and native Google read access.
 
 The outer trusted controller owns run authority, worker lease and stop ACK.
 This runner's events are untrusted display output, including terminal status.
@@ -225,6 +225,9 @@ async def stop_process(proc):
         if proc.stdin is not None:proc.stdin.close()
 
 
+MIN_SECRET_FRAGMENT=8
+
+
 class DeltaBuffer:
     """Coalesce text while holding any suffix that could become a credential."""
     def __init__(self,emit,secrets,clock=None):
@@ -250,7 +253,7 @@ class DeltaBuffer:
                     break
         if held:
             prefix,text=text[-held:],text[:-held]
-            if final:text+='[REDACTED]'
+            if final:text+='[REDACTED]' if held>=MIN_SECRET_FRAGMENT else prefix
             else:self.parts,self.size,self.started=[prefix],len(prefix),self.clock()
         if text:await self.emit(bound_event({'type':'text_delta','text':text},self.secrets))
 
@@ -575,13 +578,32 @@ def prepare(config):
     return cwd,env
 
 
-def stderr_tail(path):
-    """Last bytes of Pi's stderr (redacted by the caller via bound_event)."""
+def stderr_tail(path,secrets=()):
+    """Redact bytes with overlap before selecting the bounded stderr display."""
+    tokens=tuple(token.encode('ascii') for token in secrets)
+    overlap=max((len(token) for token in tokens),default=0)
     try:
         with open(path,'rb') as stream:
             stream.seek(0,os.SEEK_END);size=stream.tell()
-            stream.seek(max(0,size-STDERR_TAIL_BYTES))
-            return stream.read().decode('utf-8','replace') or '(no stderr output)'
+            offset=max(0,size-STDERR_TAIL_BYTES-overlap)
+            stream.seek(offset)
+            raw=stream.read(STDERR_TAIL_BYTES+overlap)
+        for token in tokens:raw=raw.replace(token,b'[REDACTED]')
+        # Redaction may shorten the window enough to expose its clipped start.
+        # Also hide a credential prefix when the file ends during a token write.
+        leading=trailing=0
+        for token in tokens:
+            for length in range(min(len(raw),len(token)-1),0,-1):
+                if offset and raw.startswith(token[-length:]):
+                    leading=max(leading,length)
+                    break
+            for length in range(min(len(raw),len(token)-1),trailing,-1):
+                if raw.endswith(token[:length]):
+                    trailing=length
+                    break
+        if trailing>=MIN_SECRET_FRAGMENT:raw=raw[:-trailing]+b'[REDACTED]'
+        if leading>=MIN_SECRET_FRAGMENT:raw=b'[REDACTED]'+raw[leading:]
+        return raw[-STDERR_TAIL_BYTES:].decode('utf-8','replace') or '(no stderr output)'
     except OSError:
         return '(stderr unavailable)'
 
@@ -633,7 +655,7 @@ async def run(config):
                 preexec_fn=unprivileged,start_new_session=True,limit=MAX_RPC_RECORD)
         async def report():
             await sink(bound_event({'type':'status','state':'slow_start',
-                'detail':stderr_tail(stderr_path)},secrets))
+                'detail':stderr_tail(stderr_path,secrets)},secrets))
         await drive(proc,config['prompt'],sink,deadline=asyncio.get_running_loop().time()+RUN_SECONDS,
                     secrets=secrets,report=report,judge=JudgeClient(config['tool_config']['capabilities']['retrieval']))
         await sink({'type':'status','state':'runner_completed'})

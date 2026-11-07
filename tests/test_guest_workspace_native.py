@@ -178,3 +178,53 @@ async def test_streaming_final_flush_hides_partial_token_and_keeps_plain_text_pr
     await buffer.add('next answer')
     await buffer.flush()
     assert events[-1]=={'type':'text_delta','text':'next answer'}
+
+
+def test_stderr_tail_redacts_before_truncating_at_google_token_boundary(tmp_path):
+    runner=module('guest_agent_pi');token='ya29.synthetic-google-access-token'
+    stderr=tmp_path/'stderr'
+    stderr.write_text(token+'x'*(runner.STDERR_TAIL_BYTES-len(token)+1))
+    result=runner.stderr_tail(stderr,[token])
+    assert token not in result and token[1:] not in result
+    assert '[REDACTED]' in result
+    assert len(result.encode())<=runner.STDERR_TAIL_BYTES
+
+
+def test_stderr_tail_masks_file_ending_in_partial_google_token(tmp_path):
+    runner=module('guest_agent_pi');token='ya29.synthetic-google-access-token'
+    stderr=tmp_path/'stderr';stderr.write_text('startup '+token[:-3])
+    assert runner.stderr_tail(stderr,[token])=='startup [REDACTED]'
+
+
+def test_stderr_tail_long_token_and_multiple_redactions_stay_private(tmp_path):
+    runner=module('guest_agent_pi');token='ya29.'+'x'*4000
+    stderr=tmp_path/'stderr';stderr.write_text('startup '+token)
+    assert runner.stderr_tail(stderr,[token])=='startup [REDACTED]'
+    stderr.write_text(token*4+' complete')
+    result=runner.stderr_tail(stderr,[token])
+    assert 'x'*20 not in result and result.endswith('[REDACTED] complete')
+
+
+def test_stderr_tail_without_credentials_retains_bounded_last_output(tmp_path):
+    runner=module('guest_agent_pi');stderr=tmp_path/'stderr'
+    stderr.write_text('x'*3000+' final diagnostic')
+    result=runner.stderr_tail(stderr,[])
+    assert result.endswith(' final diagnostic') and len(result)==runner.STDERR_TAIL_BYTES
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text,token',[('happy','ya29.google-read-token'),('42','2'+'f'*63)])
+async def test_stream_final_flush_preserves_short_incidental_secret_prefix(monkeypatch,text,token):
+    runner=module('guest_agent_pi');events=[]
+    monkeypatch.setattr(runner,'DELTA_FLUSH_CHARS',1)
+    async def emit(event):events.append(event)
+    buffer=runner.DeltaBuffer(emit,[token])
+    await buffer.add(text)
+    await buffer.flush()
+    assert ''.join(event['text'] for event in events)==text
+
+
+@pytest.mark.parametrize('text,token',[('happy','ya29.google-read-token'),('42','2'+'f'*63)])
+def test_stderr_tail_preserves_short_incidental_secret_prefix(tmp_path,text,token):
+    runner=module('guest_agent_pi');stderr=tmp_path/'stderr';stderr.write_text(text)
+    assert runner.stderr_tail(stderr,[token])==text

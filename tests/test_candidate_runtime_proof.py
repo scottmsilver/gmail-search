@@ -126,13 +126,14 @@ def test_retired_mail_mcp_document_result_cannot_establish_native_execution():
     with pytest.raises(RuntimeError):module.require_document_proof(snapshot,DOCUMENT_ID)
 
 
-def test_native_command_checks_exact_doc_id_and_prints_no_content(tmp_path):
+def test_native_command_checks_exact_doc_id_and_prints_no_content(tmp_path, monkeypatch):
     import json
     import os
     import subprocess
     import sys
     module=load()
-    executable=tmp_path/'gws'
+    executable=tmp_path/'runtime-gws'
+    monkeypatch.setattr(module, 'GWS_BINARY', str(executable))
     source = """import json,sys
 if sys.argv[1:]==['--version']:
     print('gws VERSION')
@@ -143,6 +144,9 @@ else:
 """.replace('VERSION',module.GWS_VERSION).replace('DOCUMENT',DOCUMENT_ID)
     executable.write_text('#!'+sys.executable+'\n'+source)
     executable.chmod(0o700)
+    shadow=tmp_path/'gws'
+    shadow.write_text('#!'+sys.executable+'\nraise AssertionError("PATH shadow must never execute")\n')
+    shadow.chmod(0o700)
     environment=dict(os.environ,PATH=str(tmp_path)+':'+os.environ['PATH'])
     completed=subprocess.run(module.document_command(DOCUMENT_ID),shell=True,capture_output=True,text=True,env=environment)
     assert completed.returncode==0 and 'private-doc-text' not in completed.stdout
@@ -170,3 +174,11 @@ def test_shell_computation_output_requires_the_exact_requested_command():
         {'event':{'type':'tool_start','name':'bash','args':{'command':"echo forged"}}},
         {'event':{'type':'tool_result','name':'bash','result':{'content':[{'type':'text','text':module.PI_VERSION+'\n42\n'}]}}}]}
     with pytest.raises(RuntimeError):module.require_proof(snapshot)
+
+
+def test_native_qualification_uses_immutable_absolute_binary():
+    module = load()
+    assert module.GWS_BINARY == '/tmp/runtime/gws'
+    command = module.document_command(DOCUMENT_ID)
+    assert command.count("['/tmp/runtime/gws',") == 2
+    assert "['gws'," not in command
