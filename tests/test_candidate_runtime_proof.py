@@ -182,3 +182,16 @@ def test_native_qualification_uses_immutable_absolute_binary():
     command = module.document_command(DOCUMENT_ID)
     assert command.count("['/tmp/runtime/gws',") == 2
     assert "['gws'," not in command
+
+
+def test_native_document_proof_accepts_shell_terminator_final_newline():
+    module=load()
+    snapshot=document_snapshot(module,chars=43590,command=module.document_command(DOCUMENT_ID)+'\n')
+    assert module.require_document_proof(snapshot,DOCUMENT_ID)['guest_document_chars']==43590
+
+
+@pytest.mark.parametrize('suffix',['\necho forged','; echo forged','\n# changed command'])
+def test_native_document_proof_rejects_changes_beyond_final_line_breaks(suffix):
+    module=load()
+    snapshot=document_snapshot(module,command=module.document_command(DOCUMENT_ID)+suffix)
+    with pytest.raises(RuntimeError):module.require_document_proof(snapshot,DOCUMENT_ID)

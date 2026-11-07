@@ -90,7 +90,8 @@ def _matching_bash_outputs(snapshot, command):
         if event.get('type') == 'tool_start':
             args = event.get('args')
             pending = (event.get('name') in ('bash', 'Bash') and isinstance(args, dict)
-                and args.get('command') == command)
+                and isinstance(args.get('command'), str)
+                and args['command'].rstrip('\n') == command.rstrip('\n'))
         elif event.get('type') == 'tool_result':
             matched, pending = pending, False
             if matched and event.get('name') in ('bash', 'Bash') and not event.get('is_error'):
