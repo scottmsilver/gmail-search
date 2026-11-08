@@ -120,3 +120,20 @@ async def test_content_after_usage_is_refused(setup):
     with pytest.raises(RuntimeError):
         await _through_service(setup, data)
     assert spend(setup[0]) == (0, 2000 * 2 + 200 * 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status',[400,503])
+async def test_rejected_upstream_http_status_is_logged_without_private_body_or_key(caplog,status):
+    from gmail_search.gateway.openrouter import ENDPOINT
+    from gmail_search.gateway.provider_http import ProviderProtocolError
+    def respond(request):
+        return httpx.Response(status,json={'error':{'message':'private document text and private-api-key'}})
+    async with httpx.AsyncClient(trust_env=False,transport=httpx.MockTransport(respond)) as client:
+        transport=OpenRouterHTTPTransport('private-api-key',client=client)
+        with pytest.raises(ProviderProtocolError):
+            async with transport.stream(url=ENDPOINT,body=compile(pi_request()),follow_redirects=False):
+                pytest.fail('Rejected provider response must not start a stream')
+    logs=[record.getMessage() for record in caplog.records if record.name=='gmail_search.gateway.openrouter_http']
+    assert logs==[f'OpenRouter upstream HTTP status={status} rejected']
+    assert 'private' not in '\n'.join(logs)

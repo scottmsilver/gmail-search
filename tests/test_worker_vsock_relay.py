@@ -391,3 +391,21 @@ def test_enabled_google_connect_rejects_authority_or_extra_headers(tmp_path,auth
         assert result.startswith(b'HTTP/1.1 400') and b'private' not in result
     finally:
         proxy.shutdown();proxy.server_close();thread.join(2)
+
+
+@pytest.mark.parametrize('path', ['/v1/messages','/v1/chat/completions',
+    '/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse'])
+@pytest.mark.parametrize('status',[500,502,503,504])
+def test_model_service_transient_status_reaches_native_client_without_private_payload(server,path,status):
+    server[3][path]={'status':status,'payload':b'private provider diagnostic and token'}
+    response=request(server,path)
+    assert response.startswith(f'HTTP/1.1 {status} '.encode())
+    assert b'application/json' in response
+    assert b'Model service temporarily unavailable' in response
+    assert b'private' not in response and b'Set-Cookie' not in response and b'X-Provider-Detail' not in response
+
+
+@pytest.mark.parametrize('status',[201,302,418])
+def test_model_service_unexpected_status_remains_rejected(server,status):
+    server[3]['/v1/chat/completions']={'status':status,'payload':b'private response'}
+    assert request(server,'/v1/chat/completions').startswith(b'HTTP/1.1 400')

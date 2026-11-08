@@ -149,12 +149,15 @@ def normalize(record,secrets=()):
     elif kind=='message_end':
         message=record.get('message',{})
         if type(message) is not dict or message.get('role')!='assistant':return None
-        if message.get('stopReason') in ('error','aborted'):raise RunnerError()
+        if message.get('stopReason')=='aborted':raise RunnerError()
+        if message.get('stopReason')=='error':return None
         content=message.get('content',[])
         if type(content) is not list:raise RunnerError()
         text=''.join(b['text'] for b in content if type(b) is dict and b.get('type')=='text' and type(b.get('text')) is str)
         if not text:return None
         event={'type':'text','text':text}
+    elif kind=='auto_retry_start':
+        event={'type':'status','state':'model_retrying'}
     elif kind=='extension_error' or (kind=='response' and record.get('success') is False):
         raise RunnerError()
     else:return None
@@ -332,15 +335,15 @@ def _judge_answered(record):
     result=record.get('result') if type(record) is dict else None
     content=result.get('content') if type(result) is dict else None
     if type(content) is not list:return None
-    raw=''.join(item['text'] for item in content if type(item) is dict and type(item.get('text')) is str)
-    try:
-        parsed=json.loads(raw) if raw else None
-    except ValueError:
-        return None
-    answers=parsed.get('answers') if type(parsed) is dict else None
-    answered=answers.get('answered') if type(answers) is dict else None
-    noul=answered.get('noul') if type(answered) is dict else None
-    return float(noul) if type(noul) in (int,float) and type(noul) is not bool and 0<=float(noul)<=1 else None
+    for item in content:
+        if type(item) is not dict or type(item.get('text')) is not str:continue
+        try:parsed=json.loads(item['text'])
+        except ValueError:continue
+        answers=parsed.get('answers') if type(parsed) is dict else None
+        answered=answers.get('answered') if type(answers) is dict else None
+        noul=answered.get('noul') if type(answered) is dict else None
+        if type(noul) in (int,float) and 0<=float(noul)<=1:return float(noul)
+    return None
 
 
 async def _should_followup(prompt,tools,evidence_reads,last_answered,unjudged_retrieval,last_text,judge):
@@ -356,6 +359,7 @@ async def _should_followup(prompt,tools,evidence_reads,last_answered,unjudged_re
 async def drive(proc,prompt,emit,*,deadline,secrets=(),report=None,judge=None):
     total=0
     answered=False
+    model_failed=False
     followups=0
     tools=[]
     evidence_reads=0
@@ -375,8 +379,14 @@ async def drive(proc,prompt,emit,*,deadline,secrets=(),report=None,judge=None):
                 if not raw or len(raw)>MAX_RPC_RECORD or total>MAX_RPC_OUTPUT:raise RunnerError()
                 record=json.loads(raw,object_pairs_hook=_object,parse_constant=_invalid_constant)
                 if type(record) is not dict:raise RunnerError()
+                if record.get('type')=='message_end':
+                    message=record.get('message')
+                    if type(message) is dict and message.get('role')=='assistant':
+                        model_failed=message.get('stopReason')=='error'
+                        if model_failed:answered=False
                 if record.get('type')=='agent_end':
-                    if not answered:raise RunnerError()
+                    if record.get('willRetry') is True:continue
+                    if model_failed or not answered:raise RunnerError()
                     if followups<1 and await _should_followup(
                             prompt,tools,evidence_reads,last_answered,unjudged_retrieval,last_text,judge):
                         followups+=1

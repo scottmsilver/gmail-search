@@ -8,6 +8,7 @@ No automatic retries, redirects, credentials in URLs or environment proxies.
 """
 from contextlib import asynccontextmanager
 import json
+import logging
 
 import httpx
 
@@ -15,6 +16,8 @@ from .inference import MAX_REQUEST_BYTES, _plain_json
 from .openrouter import ENDPOINT, reasoning_detail
 from .provider_http import (AnthropicHTTPTransport, ProviderProtocolError, _SSE,
                             _object, _integer, _text, _unique_object)
+
+logger = logging.getLogger(__name__)
 
 _FINISH = ('stop', 'length', 'tool_calls', 'content_filter')
 _TIERS = (None, 'default', 'standard')
@@ -165,8 +168,10 @@ class OpenRouterHTTPTransport(AnthropicHTTPTransport):
         response = None
         try:
             response = await self._client.send(request, stream=True, follow_redirects=False, auth=None)
-            if (response.status_code != 200
-                    or response.headers.get('content-type', '').split(';')[0].strip().lower() != 'text/event-stream'
+            if response.status_code != 200:
+                logger.warning('OpenRouter upstream HTTP status=%d rejected', response.status_code)
+                raise ProviderProtocolError()
+            if (response.headers.get('content-type', '').split(';')[0].strip().lower() != 'text/event-stream'
                     or response.headers.get('content-encoding', 'identity').lower() != 'identity'):
                 raise ProviderProtocolError()
             yield _OpenRouterSSE(response, body, self._max_frame, self._max_body)

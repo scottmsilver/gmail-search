@@ -26,7 +26,7 @@ configured production worker SSH alias. This is not a comprehensive infrastructu
 inventory. Its `microvm` staging directory has the base Firecracker, jailer,
 kernel and rootfs assets; it does **not** contain `agent-full.squashfs`. The
 built candidate image (Pi and Claude Code runners, dispatched by `guest_agent.py`) is SHA-256
-`f08f947eea287d32c565d7b0e0d1e3221cd18cefd4c3058fa97d027585b99a70`.
+`b4fd3997772f897b47600c2a5163a1229d2cbf32f630d4bfa7e19fb6448f0b07`.
 PI 1.5.0 has passed local synthetic RPC/MCP/subagent/image checks; jailed VM
 qualification remains required before rollout. This source pin does not change
 the active deployed image.

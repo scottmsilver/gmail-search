@@ -28,6 +28,9 @@ MAX_BODY = 20 * 1024**2
 MAX_RESPONSE = 32 * 1024**2
 MAX_RAW_RESPONSE = 4 + 4096 + 10 * 1024**2
 MAX_TUNNEL_BYTES = 12 * 1024**2
+INFERENCE_ROUTES = frozenset(('/v1/messages', '/v1/chat/completions',
+    '/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse'))
+TRANSIENT_MODEL_STATUSES = frozenset((500, 502, 503, 504))
 HEADER_SECONDS = 5
 TUNNEL_IDLE_SECONDS = 30
 GOOGLE_AUTHORITY = re.compile(r'((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+googleapis\.com):443\Z', re.ASCII)
@@ -324,6 +327,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             response=upstream.getresponse()
             expected_status=201 if route.startswith('/v1/artifacts?') else 200
             if response.status!=expected_status:
+                if route in INFERENCE_ROUTES and response.status in TRANSIENT_MODEL_STATUSES:
+                    self._model_unavailable(response.status)
+                    return
                 raise ValueError()
             response_length = None
             if raw_response:
@@ -373,6 +379,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 watcher.join(timeout=1)
             if upstream is not None:
                 upstream.close()
+
+    def _model_unavailable(self,status):
+        """Preserve retry semantics without publishing upstream bodies or headers."""
+        payload=json.dumps({'error':{'code':status,
+            'message':'Model service temporarily unavailable'}},separators=(',',':')).encode()
+        self.close_connection=True
+        self.send_response(status)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(payload)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('Connection','close')
+        self.end_headers()
+        self.wfile.write(payload)
 
     def _artifact(self,body):
         # Synthetic byte sink only. Production publication uses ArtifactStore

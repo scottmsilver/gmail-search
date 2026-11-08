@@ -477,3 +477,66 @@ print(json.dumps({'type':'agent_end'}),flush=True)
     assert [e['text'] for e in events if e['type']=='text']==['Want me to search?','Completed after nudge']
     assert [event for event in events if event['type']=='status']==[{'type':'status','state':'runner_followup'}]
 
+
+
+async def retry_transcript_process(records):
+    code='import sys,json;sys.stdin.readline();[print(json.dumps(r),flush=True) for r in json.loads(sys.argv[1])];sys.stdin.read()'
+    return await asyncio.create_subprocess_exec(sys.executable,'-u','-c',code,json.dumps(records),
+        stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,start_new_session=True,limit=65536)
+
+
+@pytest.mark.asyncio
+async def test_native_pi_retry_runs_after_intermediate_error_and_agent_end():
+    runner=module('guest_agent_pi');events=[]
+    records=[
+        {'type':'message_end','message':{'role':'assistant','stopReason':'error','errorMessage':'503 private provider detail'}},
+        {'type':'agent_end','willRetry':True},
+        {'type':'auto_retry_start','attempt':1,'maxAttempts':3,'delayMs':2000,'errorMessage':'503 private provider detail'},
+        {'type':'message_end','message':{'role':'assistant','stopReason':'stop','content':[{'type':'text','text':'Recovered answer'}]}},
+        {'type':'auto_retry_end','success':True,'attempt':1},
+        {'type':'agent_end','willRetry':False},
+    ]
+    proc=await retry_transcript_process(records)
+    async def emit(event):events.append(event)
+    await runner.drive(proc,'Finish the research',emit,deadline=asyncio.get_running_loop().time()+3)
+    assert [e['text'] for e in events if e['type']=='text']==['Recovered answer']
+    assert any(e.get('state')=='model_retrying' for e in events)
+    assert 'private provider detail' not in json.dumps(events)
+    assert not any(e.get('state')=='runner_followup' for e in events)
+    assert proc.returncode is not None
+
+
+def test_judge_score_reads_pi_formatted_structured_content_blocks():
+    runner=module('guest_agent_pi')
+    result={'content':[{'type':'text','text':'{"answers":{"answered":{"type":"noul","noul":0.09}}}'},
+        {'type':'text','text':'structuredContent:\n{"answers":{"answered":{"type":"noul","noul":0.09}}}'}]}
+    assert runner._judge_answered({'result':result})==0.09
+
+
+@pytest.mark.asyncio
+async def test_exhausted_model_error_cannot_complete_an_earlier_draft():
+    runner=module('guest_agent_pi')
+    records=[{'type':'message_end','message':{'role':'assistant','stopReason':'stop',
+        'content':[{'type':'text','text':'Earlier draft'}]}},
+        {'type':'message_end','message':{'role':'assistant','stopReason':'error'}},
+        {'type':'agent_end','willRetry':False}]
+    proc=await retry_transcript_process(records)
+    async def emit(event):pass
+    with pytest.raises(runner.RunnerError):
+        await runner.drive(proc,'Finish',emit,deadline=asyncio.get_running_loop().time()+3)
+    assert proc.returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_cancelling_native_retry_wait_reaps_process():
+    runner=module('guest_agent_pi');retrying=asyncio.Event()
+    records=[{'type':'message_end','message':{'role':'assistant','stopReason':'error'}},
+        {'type':'agent_end','willRetry':True},
+        {'type':'auto_retry_start','attempt':1,'maxAttempts':3}]
+    proc=await retry_transcript_process(records)
+    async def emit(event):
+        if event.get('state')=='model_retrying':retrying.set()
+    task=asyncio.create_task(runner.drive(proc,'Finish',emit,deadline=asyncio.get_running_loop().time()+5))
+    await asyncio.wait_for(retrying.wait(),2);task.cancel()
+    with pytest.raises(asyncio.CancelledError):await task
+    assert proc.returncode is not None
