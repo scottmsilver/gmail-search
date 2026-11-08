@@ -18,6 +18,7 @@ from gmail_search.invited_config import load_runtime_config
 from gmail_search.invited_listeners import _build_server_config, _ListenerServer, _open_listener, _signal_owner
 from gmail_search.invited_runtime import open_runtime
 from gmail_search.pi_version import PI_VERSION
+from gmail_search.gateway.provider import ProviderPaymentRequired
 
 HOST = '127.0.0.1'
 BROWSER_PORT = 8091
@@ -128,6 +129,13 @@ def qualification_question(document_id):
         'Keep the safe proof marker in the bash tool output. Your final answer must be exactly 42.')
 
 
+def require_payment_refusal(snapshot):
+    expected='The run stopped: '+str(ProviderPaymentRequired())
+    if snapshot.get('state')!='failed' or snapshot.get('reason')!=expected:
+        raise RuntimeError('Missing expected provider payment refusal')
+    return {'jailed_payment_required':'passed','status':402}
+
+
 async def claim_conversation(conversations, owner, conversation, claimed):
     def claim():
         conversations.claim(owner, conversation)
@@ -135,7 +143,9 @@ async def claim_conversation(conversations, owner, conversation, claimed):
     await _settled_call(claim)
 
 
-async def qualify(config, owner_id, *, runtime_name='pi_gemini', document_id=None):
+async def qualify(config, owner_id, *, runtime_name='pi_gemini', document_id=None, expect_payment_required=False):
+    if expect_payment_required and document_id is not None:
+        raise ValueError('Payment qualification accepts no document')
     owner = next((o for o in config.owners if o.id == owner_id), None)
     if owner is None:
         raise ValueError('Choose a configured owner for qualification')
@@ -162,10 +172,13 @@ async def qualify(config, owner_id, *, runtime_name='pi_gemini', document_id=Non
                         if snapshot['state'] in ('completed', 'failed', 'cancelled'):
                             break
                         await asyncio.sleep(.25)
-                require_proof(snapshot)
-                checks = require_document_proof(snapshot, document_id) if document_id else {}
-                result = {'jailed_runtime': 'passed', 'pi_version': PI_VERSION,
-                          'shell_computation': 42, **checks}
+                if expect_payment_required:
+                    result=require_payment_refusal(snapshot)
+                else:
+                    require_proof(snapshot)
+                    checks = require_document_proof(snapshot, document_id) if document_id else {}
+                    result = {'jailed_runtime': 'passed', 'pi_version': PI_VERSION,
+                              'shell_computation': 42, **checks}
             finally:
                 try:
                     await runtime.runs.close()
@@ -186,7 +199,7 @@ async def run_with_signals(args):
             task.cancel()
     with _signal_owner(cancel_once):
         await qualify(load_runtime_config(args.config), args.owner_id,
-            runtime_name=args.runtime, document_id=args.document_id)
+            runtime_name=args.runtime, document_id=args.document_id,expect_payment_required=args.expect_payment_required)
 
 
 def main():
@@ -195,6 +208,7 @@ def main():
     parser.add_argument('--owner-id', required=True)
     parser.add_argument('--runtime', default='pi_gemini')
     parser.add_argument('--document-id')
+    parser.add_argument('--expect-payment-required',action='store_true')
     args = parser.parse_args()
     asyncio.run(run_with_signals(args))
 

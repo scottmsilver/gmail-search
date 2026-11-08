@@ -195,3 +195,15 @@ def test_native_document_proof_rejects_changes_beyond_final_line_breaks(suffix):
     module=load()
     snapshot=document_snapshot(module,command=module.document_command(DOCUMENT_ID)+suffix)
     with pytest.raises(RuntimeError):module.require_document_proof(snapshot,DOCUMENT_ID)
+
+
+def test_expected_provider_payment_canary_requires_exact_browser_refusal():
+    from gmail_search.gateway.provider import ProviderPaymentRequired
+    module=load()
+    snapshot={'state':'failed','reason':'The run stopped: '+str(ProviderPaymentRequired())}
+    assert module.require_payment_refusal(snapshot)=={'jailed_payment_required':'passed','status':402}
+    for invalid in ({'state':'failed','reason':None},
+        {'state':'failed','reason':'Token budget exhausted'},
+        {'state':'cancelled','reason':snapshot['reason']},
+        {'state':'completed','reason':snapshot['reason']}):
+        with pytest.raises(RuntimeError):module.require_payment_refusal(invalid)

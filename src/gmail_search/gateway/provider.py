@@ -69,6 +69,13 @@ class ProviderUsage:
     output_tokens: int
 
 
+class ProviderPaymentRequired(RuntimeError):
+    """A provider billing refusal, with no upstream response text attached."""
+    def __init__(self):
+        super().__init__('The model provider returned HTTP 402 (payment required). '
+            'Check the provider account credits and API-key spending limit.')
+
+
 class ReplayRejected(AccessDenied):
     """A prior claim already owns this request; never repeat its billable call.
 
@@ -203,7 +210,7 @@ class AnthropicRunService:
                 usage = await producer
                 await self._authorize(token)
                 charge = self._charge(usage,profile,self._output_limit(body),units)
-        except (AccessDenied, TimeoutError):
+        except (AccessDenied, TimeoutError, ProviderPaymentRequired):
             raise
         except Exception:
             raise RuntimeError('Provider transport failed.') from None

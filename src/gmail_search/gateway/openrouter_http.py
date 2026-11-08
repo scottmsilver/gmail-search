@@ -14,6 +14,7 @@ import httpx
 
 from .inference import MAX_REQUEST_BYTES, _plain_json
 from .openrouter import ENDPOINT, reasoning_detail
+from .provider import ProviderPaymentRequired
 from .provider_http import (AnthropicHTTPTransport, ProviderProtocolError, _SSE,
                             _object, _integer, _text, _unique_object)
 
@@ -170,6 +171,7 @@ class OpenRouterHTTPTransport(AnthropicHTTPTransport):
             response = await self._client.send(request, stream=True, follow_redirects=False, auth=None)
             if response.status_code != 200:
                 logger.warning('OpenRouter upstream HTTP status=%d rejected', response.status_code)
+                if response.status_code==402:raise ProviderPaymentRequired()
                 raise ProviderProtocolError()
             if (response.headers.get('content-type', '').split(';')[0].strip().lower() != 'text/event-stream'
                     or response.headers.get('content-encoding', 'identity').lower() != 'identity'):

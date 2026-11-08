@@ -15,7 +15,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from .inference import MAX_REQUEST_BYTES
-from .provider import ReplayRejected
+from .provider import ProviderPaymentRequired, ReplayRejected
 from .registry import AccessDenied, BudgetExhausted
 
 logger = logging.getLogger(__name__)
@@ -141,6 +141,8 @@ async def _close(iterator):
 
 
 def _http_error(error):
+    if isinstance(error, ProviderPaymentRequired):
+        return HTTPException(402, str(error))
     if isinstance(error, ReplayRejected):
         return HTTPException(409, 'Inference request was already claimed')
     if isinstance(error, BudgetExhausted):

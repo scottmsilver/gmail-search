@@ -137,3 +137,30 @@ async def test_rejected_upstream_http_status_is_logged_without_private_body_or_k
     logs=[record.getMessage() for record in caplog.records if record.name=='gmail_search.gateway.openrouter_http']
     assert logs==[f'OpenRouter upstream HTTP status={status} rejected']
     assert 'private' not in '\n'.join(logs)
+
+
+@pytest.mark.asyncio
+async def test_provider_payment_required_reaches_browser_refusal_without_private_diagnostics(setup):
+    from fastapi import FastAPI
+    from gmail_search.gateway.inference_http import add_inference_routes
+    registry,caps,run,token=setup
+    sent=[];refusals=[]
+    def respond(request):
+        sent.append(request)
+        return httpx.Response(402,json={'error':{'message':'private provider diagnostic and private-api-key'}})
+    async def refused(capability,reason):refusals.append((capability,reason))
+    async with httpx.AsyncClient(trust_env=False,transport=httpx.MockTransport(respond)) as provider:
+        service=OpenRouterRunService(caps,OpenRouterHTTPTransport('private-api-key',client=provider))
+        service.bind_profile(run.run_id,OpenRouterProfile(MODEL,2000,200,2,3))
+        application=FastAPI()
+        add_inference_routes(application,openrouter=service,token_from_request=lambda request:token,on_refused=refused)
+        body=pi_request();body['max_completion_tokens']=200
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application),base_url='http://gateway') as client:
+            response=await client.post('/v1/chat/completions',json=body)
+    assert response.status_code==402
+    assert 'payment required' in response.json()['detail'].lower()
+    assert 'credits' in response.json()['detail'].lower()
+    assert len(sent)==1 and len(refusals)==1 and refusals[0][0]==token
+    assert 'payment required' in refusals[0][1].lower()
+    assert 'private' not in response.text+str(refusals[0][1])
+    assert spend(registry)==(0,4600)  # Existing conservative settlement stays unchanged.

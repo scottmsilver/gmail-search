@@ -9,3 +9,5 @@ Observed run773b12f8 asked whether to continue; its normal fulfillment follow-up
 5. Commit with human attribution, qualify the actual jailed runtime, deploy while idle, and verify service/worker health. Preserve original checkout's existing dirty test and never push.
 
 The real pinned SDK recovered with3model requests and1tool execution; substituting either prior relay or prior guest runner reproduced failure. The original upstream cause cannot be recovered from existing logs (gateway503 collapsed all provider errors); added status-only rejection logging for future diagnosis without request/response content.
+
+The real Sonnet canary exposed HTTP402: The provider account was depleted while the key spending cap still had headroom. Prior rollout safely restored oldrelease. Preserve provider402 as a terminal, sanitized browser refusal instead of generic503; do not purchasecredits or silently switchthe user's model. The independent Gemini canary can qualify sharedVM/GWSbehavior whileSonnetbillingis unavailable.
