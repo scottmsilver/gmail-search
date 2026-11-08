@@ -9,6 +9,9 @@ export const MAIL_SERVER = {
   lifecycle: 'lazy-keep-alive', idleTimeout: 0,
   directTools: MAIL_TOOLS, includeTools: MAIL_TOOLS, exposeResources: false,
   auth: false, oauth: false, protocolVersion: 'legacy',
+  // The text block already contains this same JSON; retain structuredContent
+  // for protocol consumers without appending another copy for the model.
+  appendStructuredContent: false,
 };
 
 // A parallel mail-researcher's copy: the server applies its mail call budget.

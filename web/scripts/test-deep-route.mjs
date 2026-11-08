@@ -463,21 +463,26 @@ function textParts(body) {
   };
 }
 
-test('answer text streams as it is written and the matching final is not repeated', async () => {
+test('a completed deep answer is shown once', async () => {
   globalThis.fetch = workerStream([['answer_delta', {text: 'Three '}], ['answer_delta', {text: '4000W heaters.'}],
     ['final', {text: 'Three 4000W heaters.'}]]);
   try {
     const parts = textParts(await (await POST(request({messages, conversation_id:'c1'}))).text());
-    assert.deepEqual(parts.starts, ['deep-stream-' + parts.starts[0].split('deep-stream-')[1]]);
+    assert.equal(parts.starts.length, 1);
     assert.equal(parts.text, 'Three 4000W heaters.');
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('a final that differs from the streamed text is still shown', async () => {
-  globalThis.fetch = workerStream([['answer_delta', {text: 'Draft'}], ['final', {text: 'Final answer'}]]);
+test('a tool recovery note stays in the progress panel and never becomes the answer', async () => {
+  globalThis.fetch = workerStream([['answer_delta', {text: 'Too big; use SQL instead.'}],
+    ['writer', {text:'Too big; use SQL instead.'}],
+    ['tool_call', {name:'mail_sql_query_batch',args:{queries:['SELECT subject FROM messages LIMIT 1']}}],
+    ['final', {text: 'Your flight history'}]]);
   try {
-    const parts = textParts(await (await POST(request({messages, conversation_id:'c1'}))).text());
-    assert.equal(parts.starts.length, 2);
-    assert.ok(parts.text.endsWith('Final answer'));
+    const body = await (await POST(request({messages, conversation_id:'c1'}))).text();
+    const parts = textParts(body);
+    assert.equal(parts.starts.length, 1);
+    assert.equal(parts.text, 'Your flight history');
+    assert.ok(body.split('\n').some(line=>line.includes('"data-deep-stage"') && line.includes('Too big; use SQL instead.')));
   } finally { globalThis.fetch = originalFetch; }
 });

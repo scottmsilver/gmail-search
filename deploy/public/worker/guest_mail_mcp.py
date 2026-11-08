@@ -597,7 +597,9 @@ def _tool_result(value):
     try:
         if type(value) is not dict:
             raise ValueError
-        text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        # Pi's output guard and native read/grep tools page by line. A compact
+        # result larger than the guard becomes one unpreviewable first line.
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2)
         text.encode("utf-8")
     except (ValueError, TypeError, UnicodeError, RecursionError):
         return _tool_error("Guest tool returned an invalid result.")

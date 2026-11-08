@@ -15,6 +15,7 @@ import {
   isDeepStagePart,
   isReasoningPart,
   isToolPart,
+  hasPendingWork,
 } from "@/lib/messageParts";
 
 const Caret = ({ open }: { open: boolean }) => (
@@ -229,7 +230,7 @@ const summarizeDeepStage = (kind: string, payload: unknown): string => {
     const t = p.text as string | undefined;
     return t ? t.slice(0, 80) + (t.length > 80 ? "…" : "") : "";
   }
-  if (kind === "assistant") {
+  if (kind === "assistant" || kind === "writer") {
     const t = p.text as string | undefined;
     if (!t) return "";
     const oneLine = t.replace(/\s+/g, " ").trim();
@@ -309,7 +310,7 @@ export const AssistantWork = () => {
   const reasoning = work.filter(isReasoningPart);
   const stages = work.filter(isDeepStagePart);
   const lastReasoning = reasoning[reasoning.length - 1];
-  const anyPending = isRunning && tools.some((t) => t.result === undefined);
+  const anyPending = hasPendingWork(isRunning,work);
   const isDeepTurn = stages.length > 0;
 
   let label: string;

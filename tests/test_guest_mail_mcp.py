@@ -35,6 +35,16 @@ class FakeTools:
         self.closed=True
 
 
+def test_large_mail_result_can_be_previewed_and_paged_by_line():
+    module=load_module()
+    value={'results':[{'thread_id':f'thread-{i}','snippet':'x'*300} for i in range(500)]}
+    result=module._tool_result(value)
+    text=result['content'][0]['text']
+    assert len(text.encode())>100*1024
+    assert len(text.splitlines()[0].encode())<1024
+    assert 'thread-0' in '\n'.join(text.splitlines()[:12])
+    assert json.loads(text)==result['structuredContent']==value
+
 @pytest.mark.asyncio
 async def test_lifecycle_lists_only_guest_tools_and_returns_structured_core_result():
     module = load_module()

@@ -48,3 +48,8 @@ export const isReasoningPart = (p: { type: string }): p is ReasoningPart => p.ty
 
 export const isDeepStagePart = (p: { type: string; name?: string }): p is DeepStagePart =>
   p.type === "data" && (p as { name?: string }).name === "deep-stage";
+
+// Worker events are deep stages rather than legacy tool-call parts. A run
+// remains live while the model thinks between its completed tool calls.
+export const hasPendingWork = (isRunning: boolean, work: readonly WorkPart[]): boolean =>
+  isRunning && work.some(part => isDeepStagePart(part) || (isToolPart(part) && part.result === undefined));
