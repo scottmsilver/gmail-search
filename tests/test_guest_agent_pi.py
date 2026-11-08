@@ -338,16 +338,21 @@ def test_a_non_pi_profile_is_refused_by_the_pi_runner(tmp_path,monkeypatch):
     with pytest.raises(runner.RunnerError):runner.prepare(envelope('mail-agent-claude-v1'))
 
 
-def test_the_opus_profile_points_pi_at_the_gateways_chat_route(tmp_path,monkeypatch):
-    """Pi's OpenAI client posts {baseUrl}/chat/completions; the relay admits /v1/chat/completions."""
+@pytest.mark.parametrize('profile,model',[
+    ('mail-agent-pi-opus-v1','claude-opus-5'),
+    ('mail-agent-pi-sonnet-5-5-v1','claude-sonnet-5-5'),
+    ('mail-agent-pi-sonnet-4-6-v1','claude-sonnet-4-6')])
+def test_claude_profiles_use_native_adaptive_messages(tmp_path,monkeypatch,profile,model):
     runner=module('guest_agent_pi');monkeypatch.setattr(runner,'RUN',tmp_path/'run')
     monkeypatch.setattr(runner.os,'chown',lambda *args:None)
-    opus=envelope('mail-agent-pi-opus-v1')
+    opus=envelope(profile)
     cwd,env=runner.prepare(opus)
     provider=json.loads((tmp_path/'run/home/pi/models.json').read_text())['providers']['gateway']
-    assert (provider['api'],provider['baseUrl'])==('openai-completions','http://127.0.0.1:18080/v1')
-    assert [m['id'] for m in provider['models']]==['anthropic/claude-opus-5']
-    assert env['OPENROUTER_API_KEY']==opus['inference_capability'] and 'ANTHROPIC_API_KEY' not in env
+    assert (provider['api'],provider['baseUrl'])==('anthropic-messages','http://127.0.0.1:18080')
+    assert provider['models'][0]['id']==model
+    assert provider['models'][0]['compat']['forceAdaptiveThinking'] is True
+    assert [m['id'] for m in provider['models']]==[model]
+    assert env['ANTHROPIC_API_KEY']==opus['inference_capability'] and 'OPENROUTER_API_KEY' not in env
 
 
 def test_text_deltas_are_normalized_and_redacted():

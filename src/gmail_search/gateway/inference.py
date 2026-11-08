@@ -360,12 +360,12 @@ def _compile(body, server_model, max_output_tokens, *, count):
 
 
 def validate_server_effort(server_model, server_effort):
-    """Closed model capability table, checked against official effort docs 2026-09-15.
+    """Closed model capability table, checked against official effort docs 2026-11-08.
 
     https://platform.claude.com/docs/en/build-with-claude/effort
     Other models require separate qualification before enabling this control.
     """
-    if server_effort is not None and (server_model != 'claude-sonnet-4-6'
+    if server_effort is not None and (server_model not in ('claude-sonnet-4-6','claude-sonnet-5-5','claude-opus-5')
             or type(server_effort) is not str or server_effort not in ('low','medium','high','max')):
         _reject()
 

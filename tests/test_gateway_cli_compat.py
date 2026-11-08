@@ -41,6 +41,21 @@ def test_claude_identity_effort_and_schema_uri_never_forwarded():
     with pytest.raises(InferenceRequestRejected):compile(request,'strict')
 
 
+@pytest.mark.parametrize('model',['claude-opus-5','claude-sonnet-5-5','claude-sonnet-4-6'])
+def test_pi_adaptive_thinking_keeps_server_effort(model):
+    request=base();request.update(model=model,max_tokens=16384,
+        thinking={'type':'adaptive','display':'summarized'},output_config={'effort':'max'})
+    result=compile_anthropic_cli_request(request,server_model=model,max_output_tokens=16384,
+        client_profile='pi-1.5.0',server_effort='medium')
+    assert result['output_config']=={'effort':'medium'}
+    assert result['thinking']==request['thinking']
+    assert request['output_config']=={'effort':'max'}
+    request['output_config']['format']={'type':'json_schema'}
+    with pytest.raises(InferenceRequestRejected):
+        compile_anthropic_cli_request(request,server_model=model,max_output_tokens=16384,
+            client_profile='pi-1.5.0',server_effort='medium')
+
+
 @pytest.mark.parametrize('profile',['strict','pi-0.84.4','claude-2.1.272'])
 @pytest.mark.parametrize('attack',['remote_image','server_tool','unknown_schema_uri','metadata_extra','output_format','bad_cache'])
 def test_compatibility_does_not_expand_provider_capabilities(profile,attack):

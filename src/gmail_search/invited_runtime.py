@@ -46,7 +46,7 @@ from .gateway.jev import jev_config_from_env
 from .gateway.judge_http import RunJudgeService
 from .gateway.gemini import ARGON_MODEL as GEMINI_ARGON_MODEL, MODEL as GEMINI_MODEL, GeminiProfile, GeminiRunService
 from .gateway.gemini_http import GeminiHTTPTransport
-from .gateway.openrouter import OpenRouterProfile, OpenRouterRunService
+from .gateway.openrouter import OpenRouterRunService
 from .gateway.openrouter_http import OpenRouterHTTPTransport
 from .gateway.provider_http import AnthropicHTTPTransport, ClaudeLoginFile
 from .gateway.provision_writer import verify_writer_access
@@ -180,18 +180,20 @@ DATA_GLOBAL_CONCURRENCY=16
 DATA_OWNER_CONCURRENCY=8
 # Each guest runtime speaks to the gateway through its own qualified CLI profile.
 CLIENT_PROFILES={'pi':PI_CLIENT_PROFILE,'claude':'claude-2.1.272'}
+ANTHROPIC_DEFAULT_MODEL='claude-sonnet-4-6'
 # Guests are told this cap; the gateway refuses anything above it.
 OUTPUT_TOKEN_LIMIT=4096
 # Pi on Gemini. MEDIUM is the legacy Pi default; thought tokens bill as output.
 GEMINI_OUTPUT_TOKEN_LIMIT=16384
 GEMINI_THINKING='MEDIUM'
-# Pi on OpenRouter-served models: runtime -> model. Medium effort, as legacy Pi.
-OPENROUTER_RUNTIMES={
-    'pi_opus':'anthropic/claude-opus-5',
-    'pi_sonnet_5_5':'anthropic/claude-sonnet-5.5',
-    'pi_sonnet_4_6':'anthropic/claude-sonnet-4.6',
+# Pi uses native Anthropic for Claude choices. Preserve the selected versions
+# and the legacy medium effort; OpenRouter account credit is not required.
+ANTHROPIC_RUNTIMES={
+    'pi_opus':'claude-opus-5',
+    'pi_sonnet_5_5':'claude-sonnet-5-5',
+    'pi_sonnet_4_6':ANTHROPIC_DEFAULT_MODEL,
 }
-OPENROUTER_OUTPUT_TOKEN_LIMIT=16384
+ANTHROPIC_OUTPUT_TOKEN_LIMIT=16384
 
 
 def anthropic_transports(provider):
@@ -265,10 +267,16 @@ def _profile_binders(provider,gemini,rates,openrouter=None,router=None):
     for runtime,client in CLIENT_PROFILES.items():
         if routed is not None and client not in routed:
             continue
-        profile=ProviderProfile(model='claude-sonnet-4-6',input_token_limit=200000,
+        profile=ProviderProfile(model=ANTHROPIC_DEFAULT_MODEL,input_token_limit=200000,
             output_token_limit=OUTPUT_TOKEN_LIMIT,input_units_per_token=rates.input_units_per_token,
             output_units_per_token=rates.output_units_per_token,client_profile=client,effort='high')
         binders[runtime]=_bind_with(provider,profile)
+    if routed is None or PI_CLIENT_PROFILE in routed:
+        for runtime,model in ANTHROPIC_RUNTIMES.items():
+            profile=ProviderProfile(model=model,input_token_limit=200000,
+                output_token_limit=ANTHROPIC_OUTPUT_TOKEN_LIMIT,input_units_per_token=rates.input_units_per_token,
+                output_units_per_token=rates.output_units_per_token,client_profile=PI_CLIENT_PROFILE,effort='medium')
+            binders[runtime]=_bind_with(provider,profile)
     if gemini is not None:
         profile=GeminiProfile(GEMINI_MODEL,200000,GEMINI_OUTPUT_TOKEN_LIMIT,rates.input_units_per_token,
             rates.output_units_per_token,thinking_level=GEMINI_THINKING)
@@ -276,11 +284,6 @@ def _profile_binders(provider,gemini,rates,openrouter=None,router=None):
         argon_profile=GeminiProfile(GEMINI_ARGON_MODEL,200000,GEMINI_OUTPUT_TOKEN_LIMIT,rates.input_units_per_token,
             rates.output_units_per_token,thinking_level=GEMINI_THINKING)
         binders['pi_gemini_argon']=_bind_with(gemini,argon_profile)
-    if openrouter is not None:
-        for runtime,model in OPENROUTER_RUNTIMES.items():
-            profile=OpenRouterProfile(model,200000,OPENROUTER_OUTPUT_TOKEN_LIMIT,rates.input_units_per_token,
-                rates.output_units_per_token,reasoning_effort='medium')
-            binders[runtime]=_bind_with(openrouter,profile)
     return binders
 
 

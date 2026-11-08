@@ -62,7 +62,7 @@ def _unique_object(pairs):
 def _usage(value, *, start):
     _object(value,'input_tokens output_tokens' if start else 'output_tokens',
             'input_tokens cache_read_input_tokens cache_creation_input_tokens cache_creation '
-            'server_tool_use service_tier inference_geo output_tokens_details')
+            'server_tool_use service_tier inference_geo output_tokens_details speed')
     for key,number in value.items():
         if key in ('input_tokens','output_tokens'):
             _integer(number)
@@ -80,6 +80,8 @@ def _usage(value, *, start):
                 raise ProviderProtocolError()
         elif key=='service_tier' and number not in (None,'standard'):
             raise ProviderProtocolError()
+        elif key=='speed' and number not in (None,'standard'):
+            raise ProviderProtocolError()  # Fast mode has different billing rates.
         # Informational, not billed. Upstream began sending 'not_available'
         # (2026-09-18); a region name is the other documented shape.
         elif key=='inference_geo' and number is not None and not 0<len(_text(number))<=64:

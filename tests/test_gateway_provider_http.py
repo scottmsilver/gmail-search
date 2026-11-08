@@ -27,6 +27,16 @@ def response_events():
     ]
 
 
+@pytest.mark.parametrize('speed',[None,'standard','fast','unknown'])
+def test_only_standard_speed_usage_is_qualified(speed):
+    from gmail_search.gateway.provider_http import _usage,ProviderProtocolError
+    usage={'input_tokens':7,'output_tokens':3,'speed':speed}
+    if speed in (None,'standard'):
+        assert _usage(usage,start=True)==usage
+    else:
+        with pytest.raises(ProviderProtocolError):_usage(usage,start=True)
+
+
 class Wire(httpx.AsyncByteStream):
     def __init__(self, chunks, *, wait=False):
         self.chunks, self.wait, self.closed = chunks, wait, False

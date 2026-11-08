@@ -435,19 +435,27 @@ def test_capabilities_last_as_long_as_the_turn(tmp_path):
     assert expiry and all(e>850 for e in expiry), 'capabilities must outlive the old 180 s cap'
 
 
-def test_pi_on_opus_binds_an_openrouter_profile_only_with_the_service(tmp_path):
+@pytest.mark.parametrize('runtime,model,guest',[
+    ('pi_opus','claude-opus-5','mail-agent-pi-opus-v1'),
+    ('pi_sonnet_5_5','claude-sonnet-5-5','mail-agent-pi-sonnet-5-5-v1'),
+    ('pi_sonnet_4_6','claude-sonnet-4-6','mail-agent-pi-sonnet-4-6-v1')])
+def test_claude_choices_use_native_anthropic_without_openrouter(tmp_path,runtime,model,guest):
     from gmail_search.invited_runtime import envelope_factory
     s=_envelope(tmp_path)
     bound=[]
-    openrouter=SimpleNamespace(bind_profile=lambda run,profile:bound.append(profile))
+    provider=SimpleNamespace(bind_profile=lambda run,profile:bound.append(profile),
+        transports_by_client={'pi-1.5.0':object()})
     rates=SimpleNamespace(input_units_per_token=2,output_units_per_token=3)
-    envelope=envelope_factory(Capabilities(s.registry),SimpleNamespace(bind_profile=None),rates,openrouter=openrouter)
-    assert 'pi_opus' in envelope.runtimes
-    packet=envelope(s.lease,'Find my receipts','pi_opus')
-    validate_bootstrap(packet,'Find my receipts','pi_opus')
-    assert json.loads(packet[4:])['profile']=='mail-agent-pi-opus-v1'
-    assert bound[0].model=='anthropic/claude-opus-5' and bound[0].reasoning_effort=='medium'
-    assert 'pi_opus' not in s.envelope.runtimes
+    envelope=envelope_factory(Capabilities(s.registry),provider,rates)
+    packet=envelope(s.lease,'Find my receipts',runtime)
+    validate_bootstrap(packet,'Find my receipts',runtime)
+    assert json.loads(packet[4:])['profile']==guest
+    assert bound[0].model==model and bound[0].effort=='medium'
+    assert bound[0].family=='anthropic' and bound[0].output_token_limit==16384
+    provider.transports_by_client={}
+    unavailable=envelope_factory(Capabilities(s.registry),provider,rates,
+        openrouter=SimpleNamespace(bind_profile=lambda *args:pytest.fail('OpenRouter fallback')))
+    assert runtime not in unavailable.runtimes
 
 
 
@@ -472,7 +480,6 @@ def test_each_runtime_binds_its_own_profile_when_all_are_configured(tmp_path):
     then reassigned, so Pi-on-Gemini bound an OpenRouter profile and every run
     was refused before launch."""
     from gmail_search.gateway.gemini import GeminiProfile
-    from gmail_search.gateway.openrouter import OpenRouterProfile
     from gmail_search.gateway.provider import ProviderProfile
     from gmail_search.invited_runtime import envelope_factory
     s=_envelope(tmp_path)
@@ -487,8 +494,8 @@ def test_each_runtime_binds_its_own_profile_when_all_are_configured(tmp_path):
     assert sorted(envelope.runtimes)==[
         'claude','pi','pi_gemini','pi_gemini_argon','pi_opus','pi_sonnet_4_6','pi_sonnet_5_5']
     for runtime,expected in (('pi_gemini',GeminiProfile),('pi_gemini_argon',GeminiProfile),
-                             ('pi_opus',OpenRouterProfile),('pi_sonnet_5_5',OpenRouterProfile),
-                             ('pi_sonnet_4_6',OpenRouterProfile),
+                             ('pi_opus',ProviderProfile),('pi_sonnet_5_5',ProviderProfile),
+                             ('pi_sonnet_4_6',ProviderProfile),
                              ('claude',ProviderProfile),('pi',ProviderProfile)):
         bound.clear()
         envelope(s.lease,'Find my receipts',runtime)

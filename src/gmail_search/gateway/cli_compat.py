@@ -41,14 +41,14 @@ def compile_anthropic_cli_request(body,*,server_model,max_output_tokens,client_p
         normalized=_copy(body)
         if type(normalized) is not dict:
             raise InferenceRequestRejected()
+        if client_profile in (PI_CLIENT_PROFILE,'claude-2.1.272') and 'output_config' in normalized:
+            config=_object(normalized.pop('output_config'),'effort')
+            if config['effort'] not in ('low','medium','high','xhigh','max'):
+                raise InferenceRequestRejected()
         if client_profile=='claude-2.1.272':
             if 'metadata' in normalized:
                 metadata=_object(normalized.pop('metadata'),'user_id')
                 _text(metadata['user_id'],4096)
-            if 'output_config' in normalized:
-                config=_object(normalized.pop('output_config'),'effort')
-                if config['effort'] not in ('low','medium','high','xhigh','max'):
-                    raise InferenceRequestRejected()
             for tool in normalized.get('tools',[]):
                 schema=tool.get('input_schema') if type(tool) is dict else None
                 if type(schema) is dict and '$schema' in schema:
