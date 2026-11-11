@@ -93,16 +93,29 @@ def test_owner_lookup_is_server_derived_not_request_supplied():
     assert 'has_full_runtime' in body
 
 
-def test_auth_me_reports_the_capability():
-    """The frontend decided what to show from a build-time origin flag, so one
-    build served the private app and another the public one, and no user could
-    differ from their deployment. The server reports it per user instead."""
-    from pathlib import Path
+@pytest.mark.parametrize('public,email,expected', [
+    (True,'owner@example.com',True), (True,'guest@example.com',False),
+    (False,'guest@example.com',True),
+])
+def test_auth_me_reports_the_capability(public_env,tmp_path,public,email,expected):
+    """The identity endpoint exposes runtime choices only to authorized users."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from gmail_search.auth import routes
+    from gmail_search.auth.session import User,require_user
 
-    source = (Path(__file__).parents[1] / 'src/gmail_search/auth/routes.py').read_text()
-    body = source[source.index('"multi_tenant": True'):]
-    body = body[:body.index('    @app.post')]
-    assert '"capabilities"' in body and 'full_runtime' in body
-    assert 'has_full_runtime' in body
-    # The private app is unrestricted, so it must report the capability too.
-    assert 'not public_auth.public_enabled() or' in body
+    public_env.setenv('GMS_FULL_RUNTIME_EMAILS','owner@example.com')
+    if not public:
+        public_env.delenv('GMS_PUBLIC_ORIGIN')
+    public_env.setattr(routes,'_catalog_deep_models',
+        lambda full_runtime:{'pi':['auto']} if full_runtime else None)
+    app=FastAPI()
+    app.dependency_overrides[require_user]=lambda:User('test-owner',email)
+    routes.register_auth_routes(app,tmp_path/'unused.db')
+    with TestClient(app) as client:
+        response=client.get('/api/auth/me')
+    assert response.status_code==200
+    result=response.json()
+    assert result['multi_tenant'] is True and result['user']['email']==email
+    assert result['capabilities']['full_runtime'] is expected
+    assert ('deep_models' in result['capabilities']) is expected
