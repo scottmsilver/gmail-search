@@ -10,6 +10,7 @@ from . import full_agent_rpc as rpc
 from .attachment_remote import SSHTransport as _SSHTransport,exchange_process
 from .registry import AccessDenied,RunLease
 from .worker import WorkerLimits
+from .manifest import RUNTIME_TIERS
 
 # One deep turn's wall clock, as the legacy deep mode allowed. The worker manager's
 # Limits.wall_seconds and the guest's RUN_SECONDS must agree (see tests).
@@ -22,6 +23,7 @@ GUEST_PROFILES={'pi':'mail-agent-pi-v1','pi_gemini':'mail-agent-pi-gemini-v1',
     'pi_gemini_argon':'mail-agent-pi-gemini-v1','pi_opus':'mail-agent-pi-opus-v1',
     'pi_sonnet_5_5':'mail-agent-pi-sonnet-5-5-v1','pi_sonnet_4_6':'mail-agent-pi-sonnet-4-6-v1',
     'claude':'mail-agent-claude-v1'}
+GUEST_PROFILES.update({runtime:'mail-agent-pi-manifest-v1' for runtime in RUNTIME_TIERS})
 
 
 def context(lease):

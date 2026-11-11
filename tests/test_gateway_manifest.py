@@ -1,0 +1,152 @@
+from types import SimpleNamespace
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from gmail_search.gateway.capabilities import Capabilities
+from gmail_search.gateway.escalation import RunEscalation
+from gmail_search.gateway.registry import Registry
+
+
+def routes():
+    from gmail_search.gateway.manifest import parse_manifest_routes
+    return parse_manifest_routes({'default':['anthropic/claude-sonnet-5-5','anthropic/claude-opus-5'],
+        'sonnet-5-5':['anthropic/claude-sonnet-5-5'],
+        'sonnet-4-6':['anthropic/claude-sonnet-4-6'], 'opus':['anthropic/claude-opus-5'],
+        'claude-code':['anthropic/claude-sonnet-4-6'],
+        **{tier:['gemini/'+model] for tier,model in (
+            ('gemini-lite','gemini-3.5-flash-lite'),('gemini-low','gemini-3.8-flash'),
+            ('gemini-medium','gemini-3.8-flash'),('gemini-high','gemini-3.8-flash'),
+            ('gemini-argon','gemini-4-argon'))}})
+
+
+@pytest.mark.parametrize('value',[{}, {'default':[]},{'default':['bare-model']},
+    {'default':['anthropic/model\n']},{'bad tier':['anthropic/model']},
+    {'default':['anthropic/model']*7}])
+def test_manifest_routes_reject_unbounded_or_ambiguous_policy(value):
+    from gmail_search.gateway.manifest import parse_manifest_routes
+    with pytest.raises(ValueError):parse_manifest_routes(value)
+
+
+def test_manifest_profile_session_and_tier_are_host_owned(tmp_path):
+    from gmail_search.gateway.manifest import ManifestProfile,ManifestRunService
+    registry=Registry(tmp_path/'registry.sqlite',is_active=lambda _:True)
+    budget=registry.create_budget('alice',10**9)
+    lease=registry.start_run('alice','chat',request_key='request',budget_id=budget)
+    service=ManifestRunService(Capabilities(registry),object(),routes=routes())
+    profile=ManifestProfile(model='auto',input_token_limit=1048576,output_token_limit=16384,
+        input_units_per_token=5,output_units_per_token=25,client_profile='pi-1.5.0',
+        allowed_models=routes()['default'])
+    service.bind_profile(lease.run_id,profile)
+    bound=service.profile(lease.run_id)
+    assert bound.session_key==lease.run_id and bound.allowed_models==profile.allowed_models
+    assert profile.session_key is None
+    assert service._compile({'model':'auto','messages':[{'role':'user','content':'hello'}],
+        'max_tokens':10,'stream':True},bound)['model']=='auto'
+    with pytest.raises(ValueError):service._compile({'model':'claude-opus-5',
+        'messages':[{'role':'user','content':'hello'}],'max_tokens':10,'stream':True},bound)
+
+
+def test_manifest_gemini_escalation_uses_declared_tiers_and_changes_model_envelope():
+    from gmail_search.gateway.manifest import ManifestProfile,ManifestRunService
+    service=object.__new__(ManifestRunService)
+    service.manifest_routes=routes();service.escalation=RunEscalation()
+    profile=ManifestProfile(model='auto',input_token_limit=1048576,output_token_limit=16384,
+        input_units_per_token=5,output_units_per_token=25,client_profile='pi-1.5.0',
+        tier='gemini-medium',allowed_models=routes()['gemini-medium'],escalation_step=2)
+    lease=SimpleNamespace(run_id='a'*32)
+    for _ in range(3):service._effective_profile(lease,profile)
+    service.escalation.note_judgments(lease.run_id,{'answered':{'noul':0.1}})
+    service.escalation.note_judgments(lease.run_id,{'answered':{'noul':0.1}})
+    assert service._effective_profile(lease,profile).tier=='gemini-high'
+    for _ in range(3):service._effective_profile(lease,profile)
+    for _ in range(2):service.escalation.note_judgments(lease.run_id,{'answered':{'noul':0.1}})
+    upgraded=service._effective_profile(lease,profile)
+    assert upgraded.tier=='gemini-argon'
+    assert upgraded.allowed_models==('gemini/gemini-4-argon',)
+
+
+def test_router_model_discovery_keeps_explicit_picker_choices():
+    from gmail_search.auth.run_routes import deep_models,_runtime
+    available={'pi_manifest','pi_manifest_sonnet_5_5','pi_manifest_gemini'}
+    assert deep_models(available)=={'pi':['auto','google/gemini-3.8-flash','anthropic/claude-sonnet-5-5']}
+    assert _runtime('pi','auto',available)=='pi_manifest'
+    assert _runtime('pi','anthropic/claude-sonnet-5-5',available)=='pi_manifest_sonnet_5_5'
+    assert _runtime('pi','google/gemini-4-argon',available) is None
+
+
+def test_router_guest_profile_has_only_a_run_capability():
+    import importlib,sys
+    from pathlib import Path
+    sys.path.insert(0,str(Path(__file__).parents[1]/'deploy/public/worker'))
+    try:
+        runner=importlib.import_module('guest_agent_pi')
+        entry=runner.PI_MODELS['mail-agent-pi-manifest-v1']
+        assert entry['model']=='auto' and entry['api']=='anthropic-messages'
+        assert entry['key']=='ANTHROPIC_API_KEY'
+        assert entry['compat']['forceAdaptiveThinking'] is True
+    finally:sys.path.pop(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['success', 'malformed', 'cancel'])
+async def test_manifest_service_reserves_before_dispatch_and_settles_cache_or_failure(tmp_path, outcome):
+    from gmail_search.gateway.manifest import ManifestProfile, ManifestRunService
+    from gmail_search.gateway.manifest_http import ManifestHTTPTransport
+    from gmail_search.manifest import ManifestConfig
+    registry=Registry(tmp_path/'registry.sqlite',is_active=lambda _:True)
+    budget=registry.create_budget('alice',10**9)
+    run=registry.start_run('alice','chat',request_key='start',budget_id=budget)
+    caps=Capabilities(registry)
+    token=caps.issue(run.run_id,audience='inference',operations=['generate']).secret
+    started=asyncio.Event()
+    closed=[]
+    def spend():
+        with registry._transaction() as db:
+            return tuple(db.execute('SELECT reserved,spent FROM budgets').fetchone())
+    def event(kind,**data):
+        return ('event: '+kind+'\ndata: '+json.dumps(dict(type=kind,**data))+'\n\n').encode()
+    class Wire(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield event('message_start',message={'id':'msg1','type':'message','role':'assistant',
+                'model':'claude-sonnet-5-5','content':[],
+                'usage':{'input_tokens':7,'cache_read_input_tokens':5,'output_tokens':1}})
+            if outcome=='cancel':
+                await asyncio.Event().wait()
+            if outcome=='malformed':
+                yield b'data: invalid\n\n'
+                return
+            yield event('content_block_start',index=0,content_block={'type':'text','text':''})
+            yield event('content_block_delta',index=0,delta={'type':'text_delta','text':'Hello'})
+            yield event('content_block_stop',index=0)
+            yield event('message_delta',delta={'stop_reason':'end_turn'},usage={'output_tokens':3})
+            yield event('message_stop')
+        async def aclose(self):closed.append(True)
+    async def handle(request):
+        assert spend()==(750,0)
+        assert request.headers['x-session-key']==run.run_id
+        assert json.loads(request.content)['model']=='auto'
+        started.set()
+        return httpx.Response(200,headers={'content-type':'text/event-stream',
+            'x-manifest-provider':'anthropic','x-manifest-model':'claude-sonnet-5-5'},stream=Wire())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle),trust_env=False) as client:
+        transport=ManifestHTTPTransport(ManifestConfig('https://router.invalid','mnfst_synthetic'),client=client)
+        service=ManifestRunService(caps,transport,routes=routes())
+        service.bind_profile(run.run_id,ManifestProfile(model='auto',input_token_limit=100,
+            output_token_limit=20,input_units_per_token=5,output_units_per_token=25,
+            client_profile='pi-1.5.0',allowed_models=routes()['default']))
+        async def collect():
+            return [part async for part in service.stream(token,'request',{'model':'auto',
+                'messages':[{'role':'user','content':'hello'}],'max_tokens':10,'stream':True})]
+        task=asyncio.create_task(collect())
+        await asyncio.wait_for(started.wait(),2)
+        if outcome=='cancel':
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):await task
+        elif outcome=='malformed':
+            with pytest.raises(RuntimeError,match='Provider transport failed'):await task
+        else:
+            assert await task
+    assert closed and spend()==(0,135 if outcome=='success' else 750)

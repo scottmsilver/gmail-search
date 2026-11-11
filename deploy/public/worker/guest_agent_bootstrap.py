@@ -14,10 +14,11 @@ PI_GEMINI_PROFILE='mail-agent-pi-gemini-v1'
 PI_OPUS_PROFILE='mail-agent-pi-opus-v1'
 PI_SONNET_5_5_PROFILE='mail-agent-pi-sonnet-5-5-v1'
 PI_SONNET_4_6_PROFILE='mail-agent-pi-sonnet-4-6-v1'
+PI_MANIFEST_PROFILE='mail-agent-pi-manifest-v1'
 # Closed set: which agent runs is chosen by the trusted controller, never by
 # the guest or the model. Anything else is refused before a runner starts.
 PROFILES=frozenset({PROFILE,CLAUDE_PROFILE,PI_GEMINI_PROFILE,PI_OPUS_PROFILE,
-    PI_SONNET_5_5_PROFILE,PI_SONNET_4_6_PROFILE})
+    PI_SONNET_5_5_PROFILE,PI_SONNET_4_6_PROFILE,PI_MANIFEST_PROFILE})
 MAX_FRAME=32768
 MAX_PROMPT=16384
 _TOKEN=re.compile(r'[a-f0-9]{64}\Z',re.ASCII)

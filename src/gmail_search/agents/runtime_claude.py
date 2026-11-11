@@ -15,11 +15,14 @@ claudebox workspace, and the orchestrator-side wiring binds it via
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -35,6 +38,7 @@ from gmail_search.agents.jsonl_tail import (  # noqa: F401
     tail_session_events,
 )
 from gmail_search.agents.orchestration import StageAgent, StageResult  # noqa: F401
+from gmail_search.manifest import manifest_config_from_env
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +65,32 @@ class ClaudeboxError(RuntimeError):
 
 
 def _claudebox_url() -> str:
+    if manifest_config_from_env() is not None:
+        raw = os.environ.get('GMAIL_MANIFEST_CLAUDEBOX_URL', '')
+        try:
+            parsed = urlsplit(raw)
+            parsed.port
+            host = parsed.hostname
+            try:
+                local = host == 'localhost' or bool(host and ipaddress.ip_address(host).is_loopback)
+            except ValueError:
+                local = False
+        except ValueError:
+            raise ClaudeboxError('Dedicated Manifest claudebox is not configured correctly.') from None
+        if (not raw or not parsed.hostname or parsed.username or parsed.password or parsed.query
+                or parsed.fragment or parsed.path not in ('', '/')
+                or (parsed.scheme != 'https' and not (parsed.scheme == 'http' and local))):
+            raise ClaudeboxError('Dedicated Manifest claudebox is not configured correctly.')
+        return raw.rstrip('/')
     return os.environ.get("GMAIL_CLAUDEBOX_URL", _DEFAULT_CLAUDEBOX_URL).rstrip("/")
 
 
 def _claudebox_token() -> str | None:
+    if manifest_config_from_env() is not None:
+        value = os.environ.get('GMAIL_MANIFEST_CLAUDEBOX_TOKEN')
+        if not value:
+            raise ClaudeboxError('Dedicated Manifest claudebox authentication is unavailable.')
+        return value
     return os.environ.get("GMAIL_CLAUDEBOX_TOKEN") or None
 
 
@@ -214,6 +240,22 @@ def _tool_calls_from_side_channel(records: list[dict]) -> list[dict[str, Any]]:
 
 def _resolve_model(agent) -> str:
     explicit = getattr(agent, "model", None)
+    config = manifest_config_from_env()
+    if config is not None:
+        from gmail_search.manifest import canonical_manifest_model
+        selected = str(explicit or os.environ.get('MANIFEST_MODEL') or 'auto')
+        if selected in ('opus', 'sonnet', 'haiku'):
+            selected = os.environ.get(f'GMAIL_MANIFEST_CLAUDEBOX_{selected.upper()}_MODEL', '')
+        if selected.startswith('claude-'):
+            selected = 'anthropic/' + selected
+        elif selected.startswith('gemini-'):
+            selected = 'google/' + selected
+        selected = canonical_manifest_model(selected)
+        if selected != 'auto' and (not re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_./:-]+', selected) or '..' in selected):
+            raise ClaudeboxError('Manifest requires a configured provider-qualified model.')
+        if selected != 'auto' and config.allowed_models and selected not in config.allowed_models:
+            raise ClaudeboxError('Manifest model is not allowed.')
+        return selected
     if explicit:
         return str(explicit)
     return os.environ.get("GMAIL_CLAUDEBOX_MODEL") or _DEFAULT_MODEL
@@ -401,6 +443,13 @@ def _extract_usage_from_response(response: dict[str, Any]) -> tuple[int, int]:
 
 def _extract_result_text(response: dict[str, Any]) -> str:
     result = response.get("result")
+    if manifest_config_from_env() is not None:
+        subtype = response.get('subtype')
+        if (response.get('isError') or response.get('is_error')
+                or subtype not in (None, 'success')
+                or not isinstance(result, str) or not result.strip()
+                or re.search(r'\[\s*🦚?\s*Manifest\s+M\d+', result)):
+            raise ClaudeboxError('Manifest did not return a complete answer.')
     if isinstance(result, str):
         return result.strip()
     return ""
@@ -414,12 +463,18 @@ def _report_cost(
     if cost_sink is None:
         return
     input_tokens, output_tokens = _extract_usage_from_response(response)
+    model = _resolve_model(agent)
+    if manifest_config_from_env() is not None:
+        reported = response.get('model')
+        if isinstance(reported, str) and re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_./:-]+', reported):
+            model = reported
     try:
         cost_sink(
             agent_name=getattr(agent, "name", "agent"),
-            model=_resolve_model(agent),
+            model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            **({'cost_known': False} if manifest_config_from_env() is not None else {}),
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"cost_sink failed (non-fatal): {exc}")
@@ -448,6 +503,11 @@ def _host_jsonl_dir_for(workspace: str) -> Path:
     transcript. `workspace="deep-XYZ"` -> mounts under
     `deploy/claudebox/claude-config/projects/-workspaces-deep-XYZ/`."""
     container_path = f"{_CLAUDEBOX_CONTAINER_WORKSPACES}/{workspace}"
+    if manifest_config_from_env() is not None:
+        root = os.environ.get('GMAIL_MANIFEST_CLAUDEBOX_PROJECTS_ROOT')
+        if not root or not Path(root).is_absolute():
+            raise ClaudeboxError('Dedicated Manifest claudebox transcript directory is unavailable.')
+        return Path(root) / encode_workspace_path(container_path)
     return _CLAUDEBOX_HOST_PROJECTS_ROOT / encode_workspace_path(container_path)
 
 
@@ -589,6 +649,10 @@ async def claudebox_invoke(
     block as the model emits it. CALLERS THAT SUPPLY `event_sink`
     MUST NOT re-emit `tool_call` events from `result.tool_calls`
     afterwards — they were already streamed."""
+    if manifest_config_from_env() is not None:
+        # Validate the dedicated service before starting any shared-state tailer.
+        _claudebox_url()
+        _claudebox_token()
     if _use_async_mode():
         return await _claudebox_invoke_async(
             agent,

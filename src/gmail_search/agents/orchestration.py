@@ -92,8 +92,10 @@ class StageAgent:
 
 
 def stage_agent(name: str, instruction: str, *, model: str | None, model_env: str) -> StageAgent:
-    """`model`, else `$model_env`, else DEFAULT_STAGE_MODEL."""
-    return StageAgent(name=name, model=model or os.environ.get(model_env, DEFAULT_STAGE_MODEL), instruction=instruction)
+    """Preserve explicit choices; let Manifest choose an unpinned stage."""
+    from gmail_search.manifest import manifest_config_from_env
+    default = (os.environ.get('MANIFEST_MODEL') or 'auto') if manifest_config_from_env() else DEFAULT_STAGE_MODEL
+    return StageAgent(name=name, model=model or os.environ.get(model_env) or default, instruction=instruction)
 
 
 @dataclass

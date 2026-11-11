@@ -592,3 +592,103 @@ async def test_native_google_proxy_is_owned_by_runtime(assembled,monkeypatch,fai
     else:
         async with module.open_runtime(assembled.config):assert calls==['start']
     assert calls==['start','close']
+
+
+def _manifest_routes():
+    from test_gateway_manifest import routes
+    return routes()
+
+
+def _configure_manifest_runtime(config,monkeypatch):
+    config.provider.use_manifest=True
+    config.provider.manifest_routes=_manifest_routes()
+    allowed=sorted({model for models in config.provider.manifest_routes.values() for model in models})
+    monkeypatch.setenv('MANIFEST_AGENT_URL','https://manifest.example/v1')
+    monkeypatch.setenv('MANIFEST_AGENT_KEY','mnfst_synthetic_test')
+    monkeypatch.setenv('MANIFEST_ALLOWED_MODELS',','.join(allowed))
+
+
+@pytest.mark.parametrize('runtime,tier,model',[
+    ('pi_manifest','default','auto'),
+    ('pi_manifest_opus','opus','auto'),
+    ('pi_manifest_sonnet_5_5','sonnet-5-5','auto'),
+    ('pi_manifest_sonnet_4_6','sonnet-4-6','auto'),
+    ('pi_manifest_gemini','gemini-medium','auto'),
+    ('pi_manifest_gemini_argon','gemini-argon','auto'),
+    ('claude','claude-code','claude-sonnet-4-6'),
+])
+def test_manifest_envelopes_bind_only_manifest_profiles_and_run_session(tmp_path,runtime,tier,model):
+    from gmail_search.gateway.manifest import ManifestProfile,ManifestRunService,RUNTIME_TIERS
+    from gmail_search.gateway.escalation import RunEscalation
+    from gmail_search.invited_runtime import envelope_factory
+    s=_envelope(tmp_path)
+    provider=ManifestRunService(Capabilities(s.registry),object(),routes=_manifest_routes(),escalation=RunEscalation())
+    rates=SimpleNamespace(input_units_per_token=2,output_units_per_token=3)
+    envelope=envelope_factory(Capabilities(s.registry),provider,rates)
+    assert envelope.runtimes==frozenset(RUNTIME_TIERS)|{'claude'}
+    packet=envelope(s.lease,'Find my receipts',runtime)
+    validate_bootstrap(packet,'Find my receipts',runtime)
+    from gmail_search.gateway.full_agent_remote import GUEST_PROFILES
+    assert json.loads(packet[4:])['profile']==GUEST_PROFILES[runtime]
+    profile=provider.profile(s.lease.run_id)
+    assert type(profile) is ManifestProfile
+    assert profile.model==model and profile.effort is None
+    assert profile.tier==(None if tier=='default' else tier)
+    assert profile.session_key==s.lease.run_id
+    assert profile.allowed_models==_manifest_routes()[tier]
+    assert profile.input_units_per_token==2 and profile.output_units_per_token==3
+    with pytest.raises(AccessDenied):
+        envelope(s.lease,'Find my receipts','pi')
+
+
+@pytest.mark.asyncio
+async def test_manifest_assembly_never_creates_direct_generation_transports(assembled,monkeypatch):
+    from gmail_search import invited_runtime as module
+    from gmail_search.gateway.manifest import ManifestRunService
+    _configure_manifest_runtime(assembled.config,monkeypatch)
+    # Raw credentials being present must never enable a fallback transport.
+    assembled.config.provider.openrouter_key='unused-raw-key'
+    def forbidden(*args,**kwargs):
+        pytest.fail('Manifest runtime must never construct a direct generation transport')
+    for name in ('AnthropicHTTPTransport','GeminiHTTPTransport','OpenRouterHTTPTransport'):
+        monkeypatch.setattr(module,name,forbidden)
+    seen={}
+    class Transport:
+        def __init__(self,config):seen['manifest_config']=config
+        async def aclose(self):assembled.closed.append('manifest')
+    monkeypatch.setattr(module,'ManifestHTTPTransport',Transport,raising=False)
+    original=module.create_gateway_app
+    def gateway(*args,**kwargs):
+        seen.update(kwargs)
+        return original(*args,**kwargs)
+    monkeypatch.setattr(module,'create_gateway_app',gateway)
+    async with module.open_runtime(assembled.config) as runtime:
+        assert type(seen['anthropic']) is ManifestRunService
+        assert seen['gemini'] is None and seen['openrouter'] is None
+        assert seen['judge'].escalation is seen['anthropic'].escalation
+        assert seen['manifest_config'].api_key=='mnfst_synthetic_test'
+        assert runtime.runtimes==frozenset(module._profile_binders(seen['anthropic'],None,assembled.config.provider))
+        assert 'pi_manifest' in runtime.runtimes and 'pi' not in runtime.runtimes
+    assert assembled.closed.count('manifest')==1
+    assert assembled.closed.count('provider')==2, 'only direct embedding and routed reranking transports'
+    assert seen['judge'].client.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure',['absent','partial','url','upstream-key','empty-allowlist','missing-model'])
+async def test_invalid_manifest_runtime_fails_before_raw_credential_fallback(assembled,monkeypatch,failure):
+    from gmail_search import invited_runtime as module
+    _configure_manifest_runtime(assembled.config,monkeypatch)
+    if failure=='absent':
+        monkeypatch.delenv('MANIFEST_AGENT_URL');monkeypatch.delenv('MANIFEST_AGENT_KEY')
+    elif failure=='partial':monkeypatch.delenv('MANIFEST_AGENT_KEY')
+    elif failure=='url':monkeypatch.setenv('MANIFEST_AGENT_URL','http://untrusted.example')
+    elif failure=='upstream-key':monkeypatch.setenv('MANIFEST_AGENT_KEY','sk-raw-upstream')
+    elif failure=='empty-allowlist':monkeypatch.delenv('MANIFEST_ALLOWED_MODELS')
+    else:monkeypatch.setenv('MANIFEST_ALLOWED_MODELS','anthropic/another-model')
+    def forbidden(*args,**kwargs):pytest.fail('No transport may open for invalid Manifest configuration')
+    for name in ('AnthropicHTTPTransport','GeminiHTTPTransport','OpenRouterHTTPTransport','ManifestHTTPTransport'):
+        monkeypatch.setattr(module,name,forbidden,raising=False)
+    with pytest.raises((ValueError,RuntimeError)):
+        async with module.open_runtime(assembled.config):pytest.fail('must fail closed')
+    assert assembled.observed=={}

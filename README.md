@@ -94,7 +94,15 @@ Each user connects their Gmail once from the web UI (Settings → Connect Gmail,
 
 For a multi-user deployment also set `GMAIL_MULTI_TENANT=1`, `BROKER_HANDOFF_SECRET`, `GMS_SESSION_SECRET` (both ≥32 bytes), and `GMS_ALLOWED_EMAILS`, then `gmail-search invite someone@gmail.com` before they sign in.
 
-### 4. Gemini API key
+### 4. Model access
+
+Generation can use a per-project Manifest Harness: set `MANIFEST_AGENT_URL` to the router origin or `/v1` base and `MANIFEST_AGENT_KEY` to its private `mnfst_` key. Buffered jobs default to `auto` on the `fast` tier; OCR uses `vision`, and agent loops use the default route or an explicit model. `MANIFEST_MODEL` optionally pins a concrete model. `MANIFEST_ALLOWED_MODELS` lists comma-separated approved `provider/model` identities; responses must carry matching router model/provider headers. Partial configuration, invalid structured output, truncated answers, and synthetic router errors fail closed. Alias refresh failures preserve existing aliases. Summary/fact cache labels stay unchanged.
+
+For the invited VM, also enable `provider.use_manifest` and supply `provider.manifest_routes` in its private runtime JSON: a bounded map from tier names to approved primary/fallback identities, including `default`. These identities must be covered by `MANIFEST_ALLOWED_MODELS`; budget rates must cover every eligible model. Explicit picker choices use trusted tiers (`opus`, `sonnet-5-5`, `sonnet-4-6`, and the five `gemini-*` escalation steps). The host owns the Harness key and stable run session header; the VM retains only its existing short-lived run capabilities. Jev uses the same key at `/v1/systemone`. The router ledger owns dollar costs; the app retains usage without guessing unknown prices.
+
+Owner Pi uses its native Messages extension and inherits routing into children. Legacy Claude modes require a dedicated app container with `ANTHROPIC_BASE_URL` and `ANTHROPIC_AUTH_TOKEN`, selected by `GMAIL_MANIFEST_CLAUDEBOX_URL`, `GMAIL_MANIFEST_CLAUDEBOX_TOKEN`, and `GMAIL_MANIFEST_CLAUDEBOX_PROJECTS_ROOT`. Explicit aliases use `GMAIL_MANIFEST_CLAUDEBOX_{SONNET,OPUS,HAIKU}_MODEL`. Missing dedicated configuration refuses the call; the shared Claude container is not a fallback.
+
+Embeddings still need a direct Gemini key: the installed router has no embeddings endpoint. Existing direct generation backends remain available when Manifest is unconfigured.
 
 ```bash
 export GEMINI_API_KEY="your-api-key-here"
@@ -285,7 +293,8 @@ src/gmail_search/
   propositions.py   — Atomic-fact extraction (Nova Lite via OpenRouter) behind find_facts
   aliases_llm.py    — LLM alias miner (indexing.alias_backend: llm)
   log_config.py     — Shared logging config (JSON opt-in), trace.py — traceparent ids
-  claudebox_creds.py — Credential health for the deep-mode sandbox
+  manifest.py      — Shared bounded router client, safe errors and strict JSON/schema checks
+  claudebox_creds.py — Credential health for the direct deep-mode sandbox
   server.py         — FastAPI: search, inbox, priority, thread, chat agent,
                        battle pool, conversations, deep SSE proxies, artifacts,
                        jobs, logs, status
@@ -354,7 +363,7 @@ src/gmail_search/
                       conditional rerank → off-topic → sender collapse →
                       topic facets
   llm/
-    backend.py      — Backend protocol (Ollama, vLLM); LLM_BACKEND selects
+    backend.py      — Backend protocol (Manifest, Ollama, vLLM); Manifest env takes priority; LLM_BACKEND selects
     ollama.py
     vllm.py         — Spawn/teardown lifecycle to avoid pinning the GPU
     openrouter.py   — OpenRouter client for the small pinned-model jobs
@@ -482,6 +491,10 @@ Connection strings and secrets are environment variables, not config: `DB_DSN` (
 
 | Setting | Default | Description |
 |---------|---------|-------------|
+| `MANIFEST_AGENT_URL` / `MANIFEST_AGENT_KEY` | unset | Project Harness endpoint and secret; both required together |
+| `MANIFEST_MODEL` | `auto` | Optional explicit generation model override |
+| `MANIFEST_ALLOWED_MODELS` | unset | Approved qualified response identities; required for invited Manifest mode |
+| `provider.use_manifest` / `provider.manifest_routes` | false / absent | Private invited runtime routing opt-in and per-tier model policy |
 | `budget.max_usd` | 200.00 in `config.yaml` (code default 5.00) | Embedding spend limit |
 | `embedding.model` | gemini-embedding-2-preview | Gemini model for embeddings |
 | `embedding.dimensions` | 3072 | Vector dimensions |
@@ -542,13 +555,13 @@ Planner ──► Retriever ──► Analyst ──► Writer ──► Critic
 - **Chat diagnostics** — the debug path shown by the chat points to a JSONL file in `~/.gmail-search-chat-logs` (override with `GMAIL_CHAT_LOG_DIR`). Deep chats record the request, backend session ID, streamed events, errors, and completion there. Pi's full conversation transcript is in `deploy/pi/sessions/<conversation_id>.jsonl`.
 - **Security posture (`pi` backend)** — `pi-sandbox` is one shared container/UID for every turn, not a per-tenant boundary; see `deploy/pi/README.md`'s "Security posture" section, and set `GMAIL_PI_BUILTIN_TOOLS=0` to disable its `bash` tool until per-session isolation exists.
 
-- **Jev (TypeSafe) in the invited service** — when `TYPESAFE_URL` and `TYPESAFE_API_KEY` are set (in `~/.config/gmail-search/invited-auth.env`), Jev does two jobs, and both are off without them. Before a Gemini run, `gateway/effort_router.py` asks Jev (one call, about 100–250 ms) whether the question is a lookup, an investigation or an exhaustive sweep, and whether it splits into independent parts. The first picks the starting step on the model ladder in `gateway/escalation.py` (`LADDER`: 3.5 Flash-Lite LOW, 3.8 Flash LOW/MEDIUM/HIGH, 4 Argon HIGH; lookups start on Flash LOW, anything else on Flash MEDIUM, and any Jev error falls back to MEDIUM). The second appends a planning hint to the prompt that sends the parts to parallel subagents (below). During the run, the guest's `judge` tool (`POST /v1/judge`) lets the agent ask typed questions instead of guessing, and its instructions tell it to check a noul `answered` after each read. Two consecutive `answered` checks below 0.5, at least three model calls after the last climb, move the run one step up the ladder for the rest of the run (upgrade-only; Gemini accepts a conversation continued by another model). A run given the parallel hint is held on its starting step, because each subagent's checks concern only its own part. The question text and evidence summaries the agent passes to `judge` are sent to TypeSafe.
+- **Jev (TypeSafe) in the invited service** — when Manifest is configured, or `TYPESAFE_URL` and `TYPESAFE_API_KEY` are set (in `~/.config/gmail-search/invited-auth.env`), Jev does two jobs; both are off without either configuration. Before a Gemini run, `gateway/effort_router.py` asks Jev (one call, about 100–250 ms) whether the question is a lookup, an investigation or an exhaustive sweep, and whether it splits into independent parts. The first picks the starting step on the model ladder in `gateway/escalation.py` (`LADDER`: 3.5 Flash-Lite LOW, 3.8 Flash LOW/MEDIUM/HIGH, 4 Argon HIGH; lookups start on Flash LOW, anything else on Flash MEDIUM, and any Jev error falls back to MEDIUM). The second appends a planning hint to the prompt that sends the parts to parallel subagents (below). During the run, the guest's `judge` tool (`POST /v1/judge`) lets the agent ask typed questions instead of guessing, and its instructions tell it to check a noul `answered` after each read. Two consecutive `answered` checks below 0.5, at least three model calls after the last climb, move the run one step up the ladder for the rest of the run (upgrade-only; Gemini accepts a conversation continued by another model). A run given the parallel hint is held on its starting step, because each subagent's checks concern only its own part. The question text and evidence summaries the agent passes to `judge` are sent to TypeSafe.
 - **Parallel subagents (invited service)** — a Pi run with the planning hint loads `pi-subagents` (`guest-agent-workflow.ts`) and hands each part to a `mail-researcher` child (`deploy/public/worker/workflow-agents/`) in one foreground `runs.all` workflow. Children run inside the parent's Pi process with the same capability and budget, use `guest-agent-subagent-mail-mcp.ts`, and get 10 mail calls each (`guest_mail_mcp.SUBAGENT_CALL_BUDGET`; `judge` and `describe_schema` are free) before being told to answer with what they have. Runs without the hint never load it. The image carries precompiled Pi extensions (`jiti-cache`, built by `warm-jiti-cache.sh` at the guest's paths and copied to `/tmp/jiti` at start), which saves about 20 s of TypeScript compilation per workflow run. Concurrency sized for a parent plus three children: model streams 16 in total and 6 per owner (`inference_http`), mail queries 16 and 8 per owner, index searches 4 per index and 6 in total with 16 leases (`search_index`). Model work notes stay in the live progress disclosure, and only the controller's completed `final` event becomes the answer. The running indicator stays visible between tool calls, and each step shows its model and elapsed time. Mail MCP JSON is line-formatted and sent to Pi once; oversized results retain a useful preview and a local file the agent can page with read/grep.
 - **Guest tool limits** — every mail tool call has a 5 s budget (`gateway/tool_deadline.py`, the guest's `TOOL_TIMEOUT_SECONDS`, and a 6 s adapter backstop). SQL that pattern-matches message or attachment text (`LIKE`/`ILIKE`/regex on `body_text`, `extracted_text`, …; `subject` stays allowed) is rejected with a message pointing to `search_emails_batch`; those scans read the whole mailbox. Each `search_emails_batch` search also takes `sender` and `recipient` filters, which take precedence over `from:`/`to:` operators in the query text. The conditional Gemini rerank is optional within that budget: it must finish 1 s before the deadline and is skipped when less than 1 s of that is left (`search_service.RERANK_FINISH_MARGIN_SECONDS`, `RERANK_MIN_SECONDS`); a skipped, timed-out or unavailable rerank returns the hybrid order and says so in `coverage.reranking` (`skipped_deadline`, `timed_out`, `unavailable`) instead of failing the search.
 
 ## Cost
 
-Image attachments use one vision request to produce verbatim transcription (`extracted_text`) and a separate factual caption (`image_description`). Transcriptions enter BM25 and semantic search; captions enter separate labeled semantic embeddings, without changing the existing BM25 indexes. Original images are preserved. OCR requires `OPENROUTER_KEY` / `OPENROUTER_API_KEY` (or `attachments.openrouter_key`), enforces zero data retention, and uses the shared scanned-PDF OCR model (`attachments.ocr_model` override). Set `attachments.ocr: false` to disable it. `attachments.ocr_max_tokens` defaults to 8192; truncated or failed results remain retryable, while successful textless images store an empty transcription.
+Image attachments use one vision request to produce verbatim transcription (`extracted_text`) and a separate factual caption (`image_description`). Transcriptions enter BM25 and semantic search; captions enter separate labeled semantic embeddings, without changing the existing BM25 indexes. Original images are preserved. OCR uses the Manifest `vision` tier when configured. The direct fallback requires `OPENROUTER_KEY` / `OPENROUTER_API_KEY` (or `attachments.openrouter_key`), enforces zero data retention, and uses the shared scanned-PDF OCR model (`attachments.ocr_model` override). Set `attachments.ocr: false` to disable it. `attachments.ocr_max_tokens` defaults to 8192; truncated or failed results remain retryable, while successful textless images store an empty transcription.
 
 For existing images, preview with `gmail-search ocr-images --email ACCOUNT --dry-run`, then run the command without `--dry-run`. It reports selected attachment IDs and `next_before_id`; pass that as `--before-id` for the next page, including when earlier files failed. Existing text/descriptions are preserved. Run the normal `embed` and `reindex` stages afterward for semantic retrieval; newly stored transcription is immediately eligible for BM25. Apply the additive `image_description` schema migration and reprovision analytical reader grants before deploying the updated gateway. Fixed search reader grants and BM25 indexes are unchanged.
 

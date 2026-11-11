@@ -842,7 +842,7 @@ def backfill(
     try:
         with backend:
             try:
-                with httpx.Client() as client:
+                with httpx.Client(trust_env=False, follow_redirects=False) as client:
                     if batch_size <= 1:
                         _run_per_email(client, pending, concurrency, backend, _persist, progress, start, total)
                     else:

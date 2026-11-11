@@ -394,3 +394,51 @@ def test_an_openrouter_key_is_optional(tmp_path):
     value["provider"]["openrouter_key"] = "sk-or-secret"
     config = load_runtime_config(_write(tmp_path, value, name="with-openrouter.json"))
     assert config.provider.openrouter_key == "sk-or-secret" and "sk-or-secret" not in repr(config)
+
+
+def test_manifest_configuration_needs_no_anthropic_secret_or_environment(tmp_path,monkeypatch):
+    value = _value(tmp_path)
+    provider = value['provider']
+    provider.pop('anthropic_key')
+    provider.update(use_manifest=True,manifest_routes={'default':['anthropic/approved']})
+    monkeypatch.setenv('MANIFEST_AGENT_URL','malformed-env-must-not-be-read-by-loader')
+    monkeypatch.delenv('MANIFEST_AGENT_KEY',raising=False)
+    before = {key:os.environ.get(key) for key in ('MANIFEST_AGENT_URL','MANIFEST_AGENT_KEY')}
+    config = load_runtime_config(_write(tmp_path,value))
+    assert config.provider.use_manifest is True
+    assert config.provider.manifest_routes == {'default':('anthropic/approved',)}
+    assert config.provider.anthropic_key is None
+    assert config.provider.gemini_key == 'gemini-key-secret'
+    assert {key:os.environ.get(key) for key in before} == before
+
+
+def test_legacy_provider_configuration_retains_default(tmp_path):
+    config = load_runtime_config(_write(tmp_path,_value(tmp_path)))
+    assert config.provider.use_manifest is False
+    assert config.provider.manifest_routes is None
+
+
+@pytest.mark.parametrize('fields',[
+    {'use_manifest':True},
+    {'manifest_routes':{'default':['anthropic/model']}},
+    {'use_manifest':False,'manifest_routes':{'default':['anthropic/model']}},
+    {'use_manifest':'true','manifest_routes':{'default':['anthropic/model']}},
+    {'use_manifest':1,'manifest_routes':{'default':['anthropic/model']}},
+    {'use_manifest':True,'manifest_routes':{}},
+    {'use_manifest':True,'manifest_routes':{'default':['bare-model']}},
+    {'use_manifest':True,'manifest_routes':None},
+])
+def test_partial_or_invalid_manifest_policy_fails_closed(tmp_path,fields):
+    value = _value(tmp_path)
+    value['provider'].update(fields)
+    with pytest.raises(ConfigError) as caught:
+        load_runtime_config(_write(tmp_path,value))
+    _assert_secret_free(caught.value)
+
+
+def test_manifest_still_requires_direct_embedding_credential(tmp_path):
+    value = _value(tmp_path)
+    value['provider'].update(use_manifest=True,manifest_routes={'default':['anthropic/model']})
+    value['provider'].pop('gemini_key')
+    with pytest.raises(ConfigError):
+        load_runtime_config(_write(tmp_path,value))

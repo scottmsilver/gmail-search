@@ -34,6 +34,10 @@ class OpenRouterBackend:
 
     def __init__(self, model_id: str | None = None):
         self.model_id = model_id or os.environ.get("PROP_LLM_MODEL", DEFAULT_MODEL)
+        from gmail_search.manifest import manifest_config_from_env
+
+        if manifest_config_from_env() is not None:
+            return
         # Fail loud if the key is missing rather than emitting unauthenticated calls.
         self._key = os.environ.get("OPENROUTER_KEY") or os.environ.get("OPENROUTER_API_KEY")
         if not self._key:
@@ -66,6 +70,10 @@ class OpenRouterBackend:
         max_tokens: int,
         json_format: bool = False,
     ) -> str:
+        from gmail_search.manifest import manifest_config_from_env, manifest_complete
+
+        if manifest_config_from_env() is not None:
+            return manifest_complete(messages, max_tokens=max_tokens, json_format=json_format, client=client)
         # Scrub lone UTF-8 surrogates from message content. Gmail bodies
         # occasionally carry unpaired surrogate code points (broken emoji /
         # mis-decoded bytes); httpx's JSON encoder then raises

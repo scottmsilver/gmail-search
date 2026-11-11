@@ -34,6 +34,9 @@ from .gateway.facts_service import FactsOwnerContext, RunFactsService
 from .gateway.full_agent_remote import FULL_LIMITS, GUEST_PROFILES, SSHFullAgentBackend, SSHTransport, validate_bootstrap
 from .gateway.http import create_gateway_app
 from .gateway.maintenance import GateReader, ReleaseIdentity
+from .gateway.manifest import ManifestRunService, manifest_binders, parse_manifest_routes
+from .gateway.manifest_http import ManifestHTTPTransport
+from .manifest import manifest_config_from_env
 from .gateway.google_read_credentials import GoogleReadCredentials, GoogleReadUnavailable
 from .gateway.google_egress import GoogleHTTPSProxy
 from .gateway.metadata_service import RunMetadataService
@@ -77,6 +80,7 @@ class Runtime:
     gateway_app: object
     runs: object = None
     conversations: object = None
+    runtimes: frozenset[str] | None = None
 
 
 @contextmanager
@@ -262,6 +266,8 @@ def judge_service_for(caps,jev,escalation):
 
 def _profile_binders(provider,gemini,rates,openrouter=None,router=None):
     """runtime -> bind(run_id), for exactly the runtimes this deployment can serve."""
+    if getattr(provider,'manifest_routes',None) is not None:
+        return manifest_binders(provider,rates,router)
     routed=getattr(provider,'transports_by_client',None)
     binders={}
     for runtime,client in CLIENT_PROFILES.items():
@@ -404,9 +410,53 @@ async def verify_databases(owners,writers,gateway,search_reader):
             pass
 
 
+def _manifest_runtime_config(provider):
+    """Validate all approved router routes before opening runtime resources."""
+    enabled=getattr(provider,'use_manifest',False)
+    routes=getattr(provider,'manifest_routes',None)
+    if type(enabled) is not bool or (not enabled and routes is not None):
+        raise ValueError('Invalid Manifest runtime configuration.')
+    if not enabled:
+        return None
+    routes=parse_manifest_routes(routes)
+    config=manifest_config_from_env()
+    identities={model for models in routes.values() for model in models}
+    if config is None or not config.allowed_models or not identities<=set(config.allowed_models):
+        raise ValueError('Invalid Manifest runtime configuration.')
+    return config
+
+
+def _legacy_generation_services(caps,settings,stack,escalation):
+    transports=anthropic_transports(settings)
+    for transport in {id(t):t for t in transports.values()}.values():
+        stack.push_async_callback(_close_async,transport)
+    provider=AnthropicRunService(caps,None,transports_by_client=transports)
+    gemini_transport=GeminiHTTPTransport(settings.gemini_key,model=GEMINI_MODEL)
+    stack.push_async_callback(_close_async,gemini_transport)
+    gemini=GeminiRunService(caps,gemini_transport,escalation=escalation,
+        transports_by_model=gemini_transports_by_model(settings.gemini_key,gemini_transport,stack))
+    openrouter=None
+    if settings.openrouter_key:
+        transport=OpenRouterHTTPTransport(settings.openrouter_key)
+        stack.push_async_callback(_close_async,transport)
+        openrouter=OpenRouterRunService(caps,transport)
+    return provider,gemini,openrouter,escalation
+
+
+def _generation_services(caps,settings,stack,manifest):
+    escalation=RunEscalation()
+    if manifest is None:
+        return _legacy_generation_services(caps,settings,stack,escalation)
+    transport=ManifestHTTPTransport(manifest)
+    stack.push_async_callback(_close_async,transport)
+    provider=ManifestRunService(caps,transport,routes=settings.manifest_routes,escalation=escalation)
+    return provider,None,None,escalation
+
+
 @asynccontextmanager
 async def open_runtime(config):
     """Acquire the complete runtime and release it after both listeners drain."""
+    manifest=_manifest_runtime_config(config.provider)
     gate=require_release(config)  # Missing/closed state creates no replacement store.
     auth=validate_public_auth_config()
     identity_secrets={auth.secret,os.environ.get('GMS_SESSION_SECRET','')} if auth else set()
@@ -465,9 +515,6 @@ async def open_runtime(config):
         broker=BoundGmailBroker(config.broker.origin,bearer=config.broker.bearer,
             signing_secret=config.broker.signing_secret,client=broker_http)
         consent=GmailConsent(identities)
-        inference_transports=anthropic_transports(config.provider)
-        for transport in {id(t):t for t in inference_transports.values()}.values():
-            stack.push_async_callback(_close_async,transport)
         embedding_transport=GeminiEmbeddingHTTPTransport(config.provider.gemini_key)
         stack.push_async_callback(_close_async,embedding_transport)
         rerank_transport=GeminiRerankerHTTPTransport(config.provider.gemini_key)
@@ -479,21 +526,17 @@ async def open_runtime(config):
         reranker=GeminiThreadReranker(registry,rerank_transport,
             profile=GeminiRerankerProfile(config.provider.rerank_input_units_per_token,
                 config.provider.rerank_output_units_per_token,'full-model-ceilings-v1'),admission=provider_admission)
-        provider=AnthropicRunService(caps,None,transports_by_client=inference_transports)
-        gemini_transport=GeminiHTTPTransport(config.provider.gemini_key,model=GEMINI_MODEL)
-        stack.push_async_callback(_close_async,gemini_transport)
-        escalation=RunEscalation()
-        gemini=GeminiRunService(caps,gemini_transport,escalation=escalation,
-            transports_by_model=gemini_transports_by_model(config.provider.gemini_key,gemini_transport,stack))
-        openrouter=None
-        if config.provider.openrouter_key:
-            openrouter_transport=OpenRouterHTTPTransport(config.provider.openrouter_key)
-            stack.push_async_callback(_close_async,openrouter_transport)
-            openrouter=OpenRouterRunService(caps,openrouter_transport)
+        provider,gemini,openrouter,escalation=_generation_services(caps,config.provider,stack,manifest)
         attachment_reader=OwnerAttachmentReader(gateway)
         locator=QueryAttachmentLocator(gateway,config.attachment_root)
         source=OwnerAttachmentSource(config.attachment_root,locate=locator.locate_raw)
         jev=jev_config_from_env()
+        router=effort_router_for(jev)
+        if router is not None:
+            stack.callback(router.client.close)
+        judge=judge_service_for(caps,jev,escalation)
+        if judge is not None:
+            stack.push_async_callback(_close_async,judge.client)
         gateway_app=create_gateway_app(RunQueryService(caps,gateway),artifacts=artifacts,
             retrieval=RunRetrievalService(caps,gateway,attachment_reader=attachment_reader),
             search=RunSearchService(caps,search_reader,indexes,embedder,
@@ -505,14 +548,14 @@ async def open_runtime(config):
             raw_attachments=RunRawAttachmentService(caps,source,
                 admission=DataAdmission(global_concurrency=2,owner_concurrency=1)),
             anthropic=provider,gemini=gemini,openrouter=openrouter,events=events,
-            judge=judge_service_for(caps,jev,escalation),
+            judge=judge,
             # A refused model call ends its run. `runs` is bound below, before
             # the gateway serves its first request.
             on_refused=lambda token,reason:runs.refuse_capability(token,reason))
         transport=SSHTransport(host=config.worker.host,port=config.worker.port,
             private_key=config.worker.private_key,known_hosts=config.worker.known_hosts)
         envelope_for=envelope_factory(caps,provider,config.provider,gemini=gemini,openrouter=openrouter,
-            router=effort_router_for(jev),google_credentials=google_credentials,
+            router=router,google_credentials=google_credentials,
             google_owners={o.id:o.email for o in config.owners})
         backend=ProductionBackend(registry,transport=transport,envelope_for=envelope_for)
         stack.push_async_callback(_close_sync,backend)
@@ -538,4 +581,4 @@ async def open_runtime(config):
             artifacts=artifacts,mail=BrowserMail(gateway,attachment_reader=attachment_reader,
                 attachment_source=source),startup_prepared=True,runtimes=envelope_for.runtimes)
         gate.require_ready()
-        yield Runtime(browser_app,gateway_app,runs,conversations)
+        yield Runtime(browser_app,gateway_app,runs,conversations,envelope_for.runtimes)

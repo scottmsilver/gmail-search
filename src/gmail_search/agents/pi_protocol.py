@@ -18,6 +18,7 @@ _SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 
 _REDACTED = "[REDACTED]"
 _SECRET_PATTERNS = (
+    re.compile(r"mnfst_[A-Za-z0-9_-]+"),
     # Google API keys.
     re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
     # Bearer tokens (the token half only; keep the "Bearer " prefix).
@@ -164,6 +165,8 @@ def build_pi_argv(
     tmpdir: str | None = None,
     runtime_env: dict[str, str] | None = None,
     skill_paths: list[str] | None = None,
+    passthrough_env: list[str] | None = None,
+    extra_extensions: list[str] | None = None,
 ) -> list[str]:
     """argv for one turn. Secrets are NOT here — the service token and
     provider key live in the container's own environment.
@@ -189,6 +192,7 @@ def build_pi_argv(
         "-i",
         "-e",
         f"GMS_SESSION_ID={session_id}",
+        *[part for name in (passthrough_env or []) for part in ("-e", name)],
         *[part for key, value in (runtime_env or {}).items() for part in ("-e", f"{key}={value}")],
         *_tmpdir_flags(tmpdir),
         "-w",
@@ -201,6 +205,7 @@ def build_pi_argv(
         *_builtin_tools_flags(builtin_tools),
         "-e",
         extension_path,
+        *[part for path in (extra_extensions or []) for part in ("-e", path)],
         *[part for path in (skill_paths or []) for part in ("--skill", path)],
         *_mcp_config_flags(mcp_config_path),
         *_session_flags(session_path),

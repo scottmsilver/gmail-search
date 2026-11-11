@@ -24,6 +24,11 @@ class JevConfig:
 
 def jev_config_from_env():
     """JevConfig when both variables are set, else None (Jev features off)."""
+    from gmail_search.manifest import manifest_config_from_env
+
+    manifest = manifest_config_from_env()
+    if manifest is not None:
+        return JevConfig(manifest.systemone_url, manifest.api_key)
     url, key = os.environ.get('TYPESAFE_URL'), os.environ.get('TYPESAFE_API_KEY')
     return JevConfig(url, key) if url and key else None
 

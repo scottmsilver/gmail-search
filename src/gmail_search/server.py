@@ -1137,8 +1137,9 @@ def create_app(
         # mount lags. The check is also re-run per-turn in
         # service.py:_real_run as belt-and-suspenders.
         from gmail_search.auth.public import public_enabled
+        from gmail_search.manifest import manifest_config_from_env
 
-        if not public_enabled():
+        if not public_enabled() and manifest_config_from_env() is None:
             sync_credentials_if_stale()
         # Prewarm in the BACKGROUND so the port accepts traffic immediately
         # instead of hanging for the full multi-GB ScaNN load. The first

@@ -48,7 +48,13 @@ export default function telemetry(pi: ExtensionAPI) {
     const key = id ? `${ctx.sessionManager.getSessionId()}:${id}` : undefined;
     if (key && seen.has(key)) return;
     if (key) seen.add(key);
-    record('message_end',ctx,{ message_id:id,model:message.model,provider:message.provider,
+    const served = typeof message.gmsServedModel === 'string'
+      && /^[A-Za-z0-9_-]+\/[A-Za-z0-9_./:-]+$/.test(message.gmsServedModel)
+      ? message.gmsServedModel : undefined;
+    const separator = served?.indexOf('/') ?? 0;
+    record('message_end',ctx,{ message_id:id,
+      model:served ? served.slice(separator + 1) : message.model,
+      provider:served ? served.slice(0,separator) : message.provider,
       usage:message.usage,stop_reason:message.stopReason,is_error:message.stopReason === 'error' });
   });
   pi.on('tool_execution_start', (event,ctx) => {

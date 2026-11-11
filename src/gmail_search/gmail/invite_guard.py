@@ -345,6 +345,14 @@ def classify_actionable_invitation(subject: str, body: str, *, model: str | None
     """
     import json
 
+    from gmail_search.manifest import manifest_config_from_env, manifest_complete
+
+    if manifest_config_from_env() is not None:
+        text = manifest_complete(
+            [{'role': 'user', 'content': _build_classifier_prompt(subject, body)}],
+            max_tokens=1024, schema=_VERDICT_JSON_SCHEMA, model=model,
+        )
+        return json.loads(text)
     model = model or _guard_model()
     if _is_openrouter_model(model):
         return _classify_via_openrouter(model, _build_classifier_prompt(subject, body))

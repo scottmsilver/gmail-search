@@ -153,6 +153,9 @@ async def qualify(config, owner_id, *, runtime_name='pi_gemini', document_id=Non
     listener = _open_listener(HOST, GATEWAY_PORT)
     try:
         async with open_runtime(config) as runtime:
+            from gmail_search.gateway.manifest import RUNTIME_ALIASES
+            if runtime.runtimes is not None and runtime_name not in runtime.runtimes:
+                runtime_name = RUNTIME_ALIASES.get(runtime_name, runtime_name)
             server = _ListenerServer(_build_server_config(runtime.gateway_app, port=GATEWAY_PORT))
             serving = asyncio.create_task(server.serve(sockets=[listener]))
             conversation = 'gms-deploy-qa-'+uuid.uuid4().hex

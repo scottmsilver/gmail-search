@@ -909,6 +909,13 @@ async def _real_run(
         **extra,
     ) -> None:
         nonlocal turn_cost_usd
+        if extra.get('cost_known') is False:
+            # The router ledger owns dollars for dynamically selected models.
+            # Preserve usage without pricing an unknown model as the old default.
+            append_event(conn, session_id=session_id, agent_name=agent_name,
+                kind='cost', payload={**extra, 'model': model,
+                    'input_tokens': input_tokens, 'output_tokens': output_tokens})
+            return
         # `extra` carries the pi runtime's context-cache counts. They go
         # to record_agent_cost (own columns + re-pricing) as well as into
         # the transcript event below; forwarding them was the missing
@@ -989,7 +996,8 @@ async def _real_run(
     # only when the mount token is already dead; "expiring"/"unknown"
     # just warn and proceed.
     _creds_expired_message: str | None = None
-    if backend in ("claude_native", "claude_code"):
+    from gmail_search.manifest import manifest_config_from_env
+    if backend in ("claude_native", "claude_code") and manifest_config_from_env() is None:
         try:
             from gmail_search.claudebox_creds import credentials_health
 

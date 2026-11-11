@@ -3,7 +3,7 @@ name: mail-verifier
 description: Optional independent check of a Gmail claim against cited messages and possible corrections.
 advertise: true
 tools: read, mcp:gmail/search_emails_batch, mcp:gmail/query_emails_batch, mcp:gmail/sql_query_batch, mcp:gmail/find_facts, mcp:gmail/get_thread_batch, mcp:gmail/get_attachment_batch, mcp:gmail/describe_schema
-extensions: /opt/pi-workflow/gmail-mcp.ts, /opt/pi-workflow/telemetry.ts
+extensions: /opt/pi-workflow/gmail-mcp.ts, /opt/pi-workflow/telemetry.ts, /opt/pi-workflow/manifest-provider.mjs
 defaultContext: fresh
 inheritProjectContext: false
 inheritSkills: false

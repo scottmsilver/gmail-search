@@ -16,6 +16,7 @@ import uuid
 from .event_http import _settled_call
 from .maintenance import require_ready_in
 from .registry import AccessDenied
+from .full_agent_remote import GUEST_PROFILES
 
 _TERMINAL=frozenset(('completed','failed','cancelled'))
 class WorkerBusy(AccessDenied):
@@ -32,7 +33,7 @@ class RunRefused(Exception):
 
 
 # Guest agents a run may boot; see full_agent_remote.GUEST_PROFILES.
-RUNTIMES=frozenset(('pi','pi_gemini','pi_gemini_argon','pi_opus','pi_sonnet_5_5','pi_sonnet_4_6','claude'))
+RUNTIMES=frozenset(GUEST_PROFILES)
 
 
 def _conversation(value):

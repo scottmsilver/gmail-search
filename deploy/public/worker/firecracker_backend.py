@@ -28,7 +28,7 @@ CGROUP = Path('/sys/fs/cgroup/gmail-worker')
 MODULE = Path('/opt/gmail-worker/firecracker_backend.py')
 ATTACHMENT_PIN = '89bf4da702506dadacc5cd08b9f4d737f27abb592eb35b7a768cc22d590f9068'
 # Separately built full-agent image; historical pins remain unchanged.
-AGENT_FULL_PIN = 'dd4044a1af6572c1423c65e5823d3175c471f302e424bd06d137cbb3e52b01db'
+AGENT_FULL_PIN = 'a45c4075779ab49b3291a61944f012b2e24d61bdce01caba5880f38ca6f37c1b'
 AGENT_PI_MCP_PIN = '478461755f2f344572bb0784685205fb173795bb5e3acae6fe523fb73dc62bbc'
 AGENT_MCP_PIN = '54303c8873abc96c27ea8cc99930e4713016a5d1b091376ed858a472f58ba7ba'
 AGENT_TOOLS_PIN = '4b981cd6a2e1eb2f28acad2d02ac6c365b4ef48b03345eb098578b9a1dd71402'

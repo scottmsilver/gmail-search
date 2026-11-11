@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from gmail_search.gateway.browser_runs import WorkerBusy, event_frame
+from gmail_search.gateway.manifest import RUNTIME_ALIASES
 from gmail_search.gateway.event_http import _settled_call
 from .identity_store import IdentityDenied
 from .public import SESSION_COOKIE
@@ -46,8 +47,14 @@ MODEL_ALIASES = {'openrouter/google/gemini-3.8-flash': 'google/gemini-3.8-flash'
 
 def _served(runtimes):
     """The table limited to runtimes this deployment can launch (None: all)."""
-    table = {backend: tuple((model, runtime) for model, runtime in pairs if runtimes is None or runtime in runtimes)
+    def available(runtime):
+        if runtimes is None or runtime in runtimes:return runtime
+        routed=RUNTIME_ALIASES.get(runtime)
+        return routed if routed in runtimes else None
+    table = {backend: tuple((model, selected) for model, runtime in pairs if (selected:=available(runtime)))
              for backend, pairs in SERVED_MODELS.items()}
+    if runtimes is not None and 'pi_manifest' in runtimes:
+        table['pi']=(('auto','pi_manifest'),)+table.get('pi',())
     return {backend: pairs for backend, pairs in table.items() if pairs}
 
 

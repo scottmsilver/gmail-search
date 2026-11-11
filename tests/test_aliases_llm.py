@@ -209,3 +209,31 @@ def test_grounding_drops_hallucinated_expansions(tmp_path, monkeypatch):
     conn.close()
     # grounded expansion survives; the hallucination is gone
     assert rows.get("wpc") == ["west pacific colony"]
+
+
+def test_manifest_outage_preserves_existing_aliases(db_backend, tmp_path, monkeypatch):
+    from gmail_search.auth.write_user import resolve_write_user_id
+    from gmail_search.manifest import ManifestError
+
+    db = db_backend['db_path']
+    init_db(db)
+    _build_corpus(db)
+    conn = get_connection(db)
+    uid = resolve_write_user_id(conn)
+    conn.execute(
+        'INSERT INTO term_aliases (term, expansions, similarity, user_id) VALUES (%s, %s, %s, %s)',
+        ('keepme', json.dumps(['known phrase']), .9, uid),
+    )
+    conn.commit()
+    conn.close()
+
+    class Unavailable:
+        def chat(self, *args, **kwargs):
+            raise ManifestError()
+
+    monkeypatch.setattr('gmail_search.llm.openrouter.OpenRouterBackend', Unavailable)
+    assert al.rebuild_term_aliases_llm(db, data_dir=tmp_path) == -1
+    conn = get_connection(db)
+    rows = conn.execute('SELECT term, expansions FROM term_aliases WHERE user_id = %s', (uid,)).fetchall()
+    conn.close()
+    assert {r['term']: json.loads(r['expansions']) for r in rows} == {'keepme': ['known phrase']}

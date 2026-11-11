@@ -14,6 +14,7 @@ import unicodedata
 from .auth.invited_broker import BoundGmailBroker
 from .gateway.database import ReaderCredential
 from .gateway.maintenance import ReleaseIdentity
+from .gateway.manifest import parse_manifest_routes
 from .gateway.partition_profiles import TEXT_OWNER_PARTITIONS_V1
 from .pi_version import PI_CLIENT_PROFILE
 from .gateway.provider import ProviderProfile
@@ -104,6 +105,8 @@ class ProviderConfig:
     claude_login_file: Path | None = None
     # OpenRouter, for Pi's OpenRouter-served picker models. Optional.
     openrouter_key: str | None = field(default=None, repr=False)
+    use_manifest: bool = False
+    manifest_routes: dict[str, tuple[str, ...]] | None = None
 
 
 @dataclass(frozen=True)
@@ -323,7 +326,24 @@ def _provider_secret(value: Any) -> str:
     return value
 
 
+def _manifest_policy(value: Any):
+    if type(value) is not dict:
+        raise _invalid()
+    enabled = value.get('use_manifest', False)
+    if type(enabled) is not bool:
+        raise _invalid()
+    if not enabled:
+        if 'manifest_routes' in value:
+            raise _invalid()
+        return False, None
+    try:
+        return True, parse_manifest_routes(value.get('manifest_routes'))
+    except ValueError:
+        raise _invalid() from None
+
+
 def _provider(value: Any) -> ProviderConfig:
+    use_manifest, manifest_routes = _manifest_policy(value)
     fields = {
         "gemini_key",
         "input_units_per_token",
@@ -335,8 +355,8 @@ def _provider(value: Any) -> ProviderConfig:
     }
     credentials = ({"anthropic_key", "claude_oauth_token", "claude_login_file"} & set(value)
                    if type(value) is dict else set())
-    optional = {"openrouter_key"} & set(value) if type(value) is dict else set()
-    if not credentials or {"claude_oauth_token", "claude_login_file"} <= credentials:
+    optional = {"openrouter_key", "use_manifest", "manifest_routes"} & set(value) if type(value) is dict else set()
+    if (not use_manifest and not credentials) or {"claude_oauth_token", "claude_login_file"} <= credentials:
         raise _invalid()
     value = _object(value, fields | credentials | optional)
     anthropic_key = _provider_secret(value["anthropic_key"]) if "anthropic_key" in value else None
@@ -379,6 +399,8 @@ def _provider(value: Any) -> ProviderConfig:
         rerank_input_units_per_token=rerank_input_rate,
         rerank_output_units_per_token=rerank_output_rate,
         fact_model_tag=fact_model_tag,
+        use_manifest=use_manifest,
+        manifest_routes=manifest_routes,
     )
 
 

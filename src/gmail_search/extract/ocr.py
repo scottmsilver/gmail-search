@@ -115,6 +115,16 @@ def _ocr_image(
             {"type": "image_url", "image_url": {"url": data_url}},
         ]}],
     }
+    from gmail_search.manifest import manifest_config_from_env, manifest_complete
+
+    if manifest_config_from_env() is not None:
+        try:
+            text = manifest_complete(body['messages'], max_tokens=max_tokens,
+                json_format=describe, tier='vision', client=client)
+            return _complete_text({'choices': [{'finish_reason': 'stop', 'message': {'content': text}}]}, describe=describe)
+        except Exception:
+            logger.warning('Manifest OCR returned incomplete or invalid content')
+            return None
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     for attempt in range(3):
         try:
@@ -139,15 +149,18 @@ def ocr_images(images: list[Path], config: dict[str, Any], *, describe: bool = F
     """Return complete OCR (possibly empty), or None so failures remain retryable."""
     if not images or not config.get("ocr", True):
         return None
+    from gmail_search.manifest import manifest_config_from_env
+
+    manifest = manifest_config_from_env()
     api_key = config.get("openrouter_key") or os.environ.get("OPENROUTER_KEY") or os.environ.get("OPENROUTER_API_KEY")
-    if not api_key:
+    if manifest is None and not api_key:
         return None
     max_tokens = config.get("ocr_max_tokens", DEFAULT_OCR_MAX_TOKENS)
     if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_OCR_MAX_TOKENS:
         logger.warning("ocr_max_tokens must be an integer from 1 to %s", MAX_OCR_MAX_TOKENS)
         return None
     model = config.get("ocr_model", OCR_MODEL)
-    with httpx.Client(timeout=60.0) as client:
+    with httpx.Client(timeout=60.0, trust_env=False, follow_redirects=False) as client:
         with ThreadPoolExecutor(max_workers=min(4, len(images))) as pool:
             parts = list(pool.map(
                 lambda path: _ocr_image(client, path, api_key, model, describe=describe, max_tokens=max_tokens), images,

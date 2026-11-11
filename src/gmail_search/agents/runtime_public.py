@@ -23,6 +23,7 @@ from gmail_search.agents.deep_events import (
 )
 from gmail_search.agents.session import append_event, finalize_session, session_elapsed_ms
 from gmail_search.store.db import get_connection
+from gmail_search.manifest import manifest_achat, manifest_config_from_env
 
 logger = logging.getLogger(__name__)
 MAX_ROUNDS = 10
@@ -212,6 +213,74 @@ async def _drive(client, conn, session_id, question, user_id, cost_sink: CostSin
     raise PublicRuntimeError('Chat round limit reached. Please narrow your question.')
 
 
+def _manifest_tools():
+    return [
+        {'type': 'function', 'function': {'name': name, 'description': desc,
+         'parameters': {'type': 'object', 'properties': {
+             key: {**spec, 'type': spec['type'].lower()} for key, spec in props.items()},
+             'required': required, 'additionalProperties': False}}}
+        for name, (desc, props, required) in TOOLS.items()
+    ]
+
+
+async def _drive_manifest(conn, session_id, question, user_id, cost_sink=None, *, session_key=None):
+    messages = [{'role': 'system', 'content': SYSTEM_INSTRUCTION}, {'role': 'user', 'content': question}]
+    calls = []
+    model = os.environ.get('GMAIL_PUBLIC_MODEL') or os.environ.get('GMAIL_PI_MODEL') or None
+    for _ in range(MAX_ROUNDS):
+        if len(json.dumps(messages, ensure_ascii=False)) > MAX_CONTEXT_CHARS:
+            raise PublicRuntimeError('Chat context limit reached. Please narrow your question.')
+        response = await manifest_achat(messages, max_tokens=8192, model=model,
+            tools=_manifest_tools(), allow_tool_calls=True, session_key=session_key or session_id)
+        usage = response.get('usage')
+        if usage is not None:
+            # The routed model's subscription/fallback pricing lives in Manifest.
+            # Preserve usage without running the legacy Gemini price estimator.
+            append_event(conn, session_id=session_id, agent_name='public', kind='usage',
+                payload={'model': response['model'], 'input_tokens': usage.get('prompt_tokens', 0),
+                         'output_tokens': usage.get('completion_tokens', 0), 'cost_known': False})
+        message = response['choices'][0]['message']
+        if len(json.dumps(message, ensure_ascii=False)) > MAX_CONTEXT_CHARS:
+            raise PublicRuntimeError('Model response exceeds the size limit.')
+        text = message.get('content') or ''
+        if len(text) > MAX_OUTPUT_CHARS:
+            raise PublicRuntimeError('Answer exceeds the size limit.')
+        functions = message.get('tool_calls') or []
+        if not functions:
+            if not text.strip():
+                raise PublicRuntimeError('The model did not return an answer.')
+            emit_retriever_events(conn, session_id, calls, skip_per_tool_emission=True)
+            return text
+        if len(calls) // 2 + len(functions) > MAX_TOOL_CALLS:
+            raise PublicRuntimeError('Retrieval call limit reached. Please narrow your question.')
+        validated, identifiers = [], set()
+        # Parse and validate the whole batch before dispatching any retrieval.
+        for call in functions:
+            identifier = call['id']
+            if identifier in identifiers:
+                raise PublicRuntimeError('Invalid retrieval call identifiers.')
+            identifiers.add(identifier)
+            function = call['function']
+            raw = function['arguments']
+            if len(raw) > MAX_TOOL_ARGS_CHARS:
+                raise PublicRuntimeError('Retrieval arguments exceed the size limit.')
+            try:
+                args = json.loads(raw)
+            except ValueError:
+                raise PublicRuntimeError('Invalid retrieval arguments.') from None
+            _validate_call(function['name'], args)
+            validated.append((identifier, function['name'], args))
+        messages.append(message)
+        for identifier, name, args in validated:
+            entry = {'name': name, 'args': args}
+            append_event(conn, session_id=session_id, agent_name='retriever', kind='tool_call', payload=entry)
+            result = _bounded_result(await _dispatch(name, args, user_id))
+            calls.extend([entry, {'name': name, 'response': result}])
+            messages.append({'role': 'tool', 'tool_call_id': identifier,
+                             'content': json.dumps(result, ensure_ascii=False)})
+    raise PublicRuntimeError('Chat round limit reached. Please narrow your question.')
+
+
 async def public_run(db_path: Path, session_id: str, question: str, user_id: str,
                      conversation_id: str | None = None, cost_sink: CostSink | None = None) -> None:
     """Complete or error an already owner-checked session, with bounded retrieval.
@@ -233,8 +302,12 @@ async def public_run(db_path: Path, session_id: str, question: str, user_id: str
             raise PublicRuntimeError('Question is empty or exceeds the size limit.')
         emit_plan_event(conn, session_id, agent_name='public', approach='Search and read your Gmail evidence')
         async with asyncio.timeout(TURN_TIMEOUT_SECONDS):
-            client = _new_client()
-            answer = await _drive(client, conn, session_id, question, user_id, cost_sink=cost_sink)
+            if manifest_config_from_env() is not None:
+                answer = await _drive_manifest(conn, session_id, question, user_id, cost_sink=cost_sink,
+                                               session_key=conversation_id or session_id)
+            else:
+                client = _new_client()
+                answer = await _drive(client, conn, session_id, question, user_id, cost_sink=cost_sink)
         elapsed_ms = session_elapsed_ms(conn, session_id)
         emit_writer_and_final(conn, session_id, answer, elapsed_ms=elapsed_ms)
         finalize_session(conn, session_id, status='done', final_answer=answer)

@@ -2,6 +2,8 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from gmail_search.llm import generate_background_text
+
 from gmail_search.store.schema_profile import selected_bm25_key, selected_profile
 
 # The canonical schema now lives in `pg_schema.sql`. The SQLite `SCHEMA`
@@ -630,23 +632,14 @@ def _auto_label_topics(conn, user_id):
         )
 
     try:
-        import os
-
-        from google import genai
-
-        api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-        client = genai.Client(api_key=api_key) if api_key else genai.Client()
-
-        response = client.models.generate_content(
-            model="gemini-3.1-flash-lite-preview",
-            contents=(
-                "Label each node in this email topic hierarchy with a short 2-4 word name. "
-                "Parent nodes should have broader names, children should be more specific. "
-                "Return ONLY a JSON object mapping node ID to label. "
-                'Example: {"root": "All Email", "root.0": "Work", "root.0.0": "Projects"}\n\n' + "\n".join(summaries)
-            ),
-        )
-        text = response.text.strip()
+        text = generate_background_text(
+            "Label each node in this email topic hierarchy with a short 2-4 word name. "
+            "Parent nodes should have broader names, children should be more specific. "
+            "Return ONLY a JSON object mapping node ID to label. "
+            'Example: {"root": "All Email", "root.0": "Work", "root.0.0": "Projects"}\n\n'
+            + "\n".join(summaries),
+            json_format=True,
+        ).strip()
         if "```" in text:
             text = text.split("```")[1]
             if text.startswith("json"):
@@ -654,7 +647,10 @@ def _auto_label_topics(conn, user_id):
         label_map = json.loads(text)
 
         for tid, label in label_map.items():
-            conn.execute("UPDATE topics SET label = %s WHERE topic_id = %s AND user_id = %s", (label, tid, user_id))
+            conn.execute(
+                "UPDATE topics SET label = %s WHERE topic_id = %s AND user_id = %s",
+                (label, tid, user_id),
+            )
         conn.commit()
         logger.info(f"Auto-labeled {len(label_map)} topic nodes")
 
@@ -1098,12 +1094,13 @@ def _validate_aliases_with_llm(conn, *, user_id: Optional[str] = None):
     """
     import json
     import logging
-    import os
 
     logger = logging.getLogger(__name__)
 
     if user_id is None:
-        rows = conn.execute("SELECT term, expansions, similarity FROM term_aliases").fetchall()
+        rows = conn.execute(
+            "SELECT term, expansions, similarity FROM term_aliases"
+        ).fetchall()
     else:
         rows = conn.execute(
             "SELECT term, expansions, similarity FROM term_aliases WHERE user_id = %s",
@@ -1116,33 +1113,28 @@ def _validate_aliases_with_llm(conn, *, user_id: Optional[str] = None):
     candidates = []
     for r in rows:
         exps = json.loads(r["expansions"])
-        candidates.append(f"{r['term']} → {', '.join(exps[:2])} (co-occurrence: {r['similarity']:.0%})")
+        candidates.append(
+            f"{r['term']} → {', '.join(exps[:2])} (co-occurrence: {r['similarity']:.0%})"
+        )
 
     # Process in chunks of 100 (Gemini can handle this in one call)
     try:
-        from google import genai
-
-        api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-        client = genai.Client(api_key=api_key) if api_key else genai.Client()
-
         bad_terms = set()
         for i in range(0, len(candidates), 100):
             chunk = candidates[i : i + 100]
-            response = client.models.generate_content(
-                model="gemini-3.1-flash-lite-preview",
-                contents=(
-                    "These are candidate abbreviation→expansion pairs mined from a personal email corpus. "
-                    "The co-occurrence percentage shows how often they appear in the same emails. "
-                    "Score each from 1 to 5 on how likely this is a REAL abbreviation or alias:\n"
-                    "  5 = definitely real (e.g., NY→New York, GCP→Google Cloud)\n"
-                    "  4 = very likely real (e.g., personal/org abbreviation)\n"
-                    "  3 = possibly real, unclear\n"
-                    "  2 = probably noise\n"
-                    "  1 = definitely noise (encoding artifacts, random words)\n"
-                    'Return ONLY a JSON object: {"abbreviation": score}\n\n' + "\n".join(chunk)
-                ),
-            )
-            text = response.text.strip()
+            text = generate_background_text(
+                "These are candidate abbreviation→expansion pairs mined from a personal email corpus. "
+                "The co-occurrence percentage shows how often they appear in the same emails. "
+                "Score each from 1 to 5 on how likely this is a REAL abbreviation or alias:\n"
+                "  5 = definitely real (e.g., NY→New York, GCP→Google Cloud)\n"
+                "  4 = very likely real (e.g., personal/org abbreviation)\n"
+                "  3 = possibly real, unclear\n"
+                "  2 = probably noise\n"
+                "  1 = definitely noise (encoding artifacts, random words)\n"
+                'Return ONLY a JSON object: {"abbreviation": score}\n\n'
+                + "\n".join(chunk),
+                json_format=True,
+            ).strip()
             if "```" in text:
                 text = text.split("```")[1]
                 if text.startswith("json"):
@@ -1161,7 +1153,9 @@ def _validate_aliases_with_llm(conn, *, user_id: Optional[str] = None):
             protected = set()
             for term in bad_terms:
                 if user_id is None:
-                    row = conn.execute("SELECT similarity FROM term_aliases WHERE term = %s", (term,)).fetchone()
+                    row = conn.execute(
+                        "SELECT similarity FROM term_aliases WHERE term = %s", (term,)
+                    ).fetchone()
                 else:
                     row = conn.execute(
                         "SELECT similarity FROM term_aliases WHERE user_id = %s AND term = %s",

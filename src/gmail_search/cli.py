@@ -1623,7 +1623,7 @@ def propositionize(ctx, batch, loop, loop_sleep, email):
     def _one_pass() -> dict:
         conn = get_connection(db_path)
         try:
-            with _httpx.Client() as client:
+            with _httpx.Client(trust_env=False, follow_redirects=False) as client:
                 return _P.propositionize_pending(
                     conn, client, backend, embedder, user_id=active_user_id, owner=owner, batch=batch
                 )

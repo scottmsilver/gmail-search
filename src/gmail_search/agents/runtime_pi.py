@@ -44,6 +44,7 @@ from gmail_search.gateway.effort_router import (
 )
 from gmail_search.gateway.jev import JevConfig, jev_config_from_env
 from gmail_search.store.db import get_connection
+from gmail_search.manifest import manifest_config_from_env
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +269,8 @@ def _env_float(name: str, default: float) -> float:
 
 
 def pi_model() -> str:
+    if manifest_config_from_env() is not None:
+        return os.environ.get("GMAIL_PI_MODEL") or os.environ.get("MANIFEST_MODEL") or "auto"
     return os.environ.get("GMAIL_PI_MODEL") or _DEFAULT_MODEL
 
 
@@ -514,6 +517,7 @@ class TurnOutcome:
     final_text: str
     local_tool_calls: list[dict] = field(default_factory=list)
     usage: pp.UsageStats | None = None
+    manifest_usage_reported: bool = False
 
 
 class PiTurnFailed(PiRpcError):
@@ -528,9 +532,10 @@ class PiTurnFailed(PiRpcError):
     itself also failed.
     """
 
-    def __init__(self, message: str, usage: pp.UsageStats | None = None):
+    def __init__(self, message: str, usage: pp.UsageStats | None = None, *, manifest_usage_reported=False):
         super().__init__(message)
         self.usage = usage
+        self.manifest_usage_reported = manifest_usage_reported
 
 
 class _TurnState:
@@ -545,6 +550,8 @@ class _TurnState:
         # prose followed by more tool activity is surfaced (the last
         # message stays the final answer, not a duplicated event).
         self.pending_text: str | None = None
+        self.manifest_usage_reported = False
+        self.workflow = False
 
 
 ToolEventSink = Callable[[str, dict], Awaitable[None]]
@@ -552,6 +559,9 @@ ToolEventSink = Callable[[str, dict], Awaitable[None]]
 
 def _raise_if_no_answer(state: _TurnState) -> None:
     """Raise PiRpcError if pi stopped with error or has no final answer."""
+    if manifest_config_from_env() is not None:
+        if state.stop_reason not in (None, "stop") or re.search(r'\[\s*🦚?\s*Manifest\s+M\d+', state.final_text):
+            raise PiRpcError("Manifest did not return a complete answer.")
     if state.stop_reason in ("error", "aborted"):
         msg = f"pi stopped with {state.stop_reason}: {state.error_message or 'no error message'}"
         raise PiRpcError(msg)
@@ -574,6 +584,7 @@ async def drive_turn(
     caller aborts the client."""
     started = time.monotonic()
     state = _TurnState()
+    state.workflow = workflow
     if workflow:
         await _workflow_control(client, "status", timeout=min(15, hard_timeout))
     await client.send({"type": "prompt", "message": question})
@@ -621,9 +632,11 @@ async def drive_turn(
         # the client is still alive (`_run_turn` aborts it only after
         # this propagates) and carry it out on the exception so the
         # caller can still record the cost.
-        raise PiTurnFailed(str(exc), usage=await _fetch_usage(client)) from exc
+        raise PiTurnFailed(str(exc), usage=await _fetch_usage(client),
+                           manifest_usage_reported=state.manifest_usage_reported) from exc
     usage = await _fetch_usage(client)
-    return TurnOutcome(final_text=state.final_text, local_tool_calls=state.local_tool_calls, usage=usage)
+    return TurnOutcome(final_text=state.final_text, local_tool_calls=state.local_tool_calls, usage=usage,
+                       manifest_usage_reported=state.manifest_usage_reported)
 
 
 def _is_malformed_call(state: _TurnState) -> bool:
@@ -691,6 +704,16 @@ async def _handle_record(rec: dict, state: _TurnState, on_tool_event: ToolEventS
         if start is not None:
             state.local_tool_calls.extend(pp.bash_as_run_code(start, rec))
     elif kind == "message_end":
+        message = rec.get('message') or {}
+        usage = message.get('usage')
+        if not state.workflow and manifest_config_from_env() is not None and message.get('role') == 'assistant' and isinstance(usage, dict):
+            tokens = {name: usage.get(key, 0) for name, key in (
+                ('input_tokens', 'input'), ('output_tokens', 'output'),
+                ('cache_read_tokens', 'cacheRead'), ('cache_write_tokens', 'cacheWrite'))}
+            if all(type(value) is int and value >= 0 for value in tokens.values()):
+                await on_tool_event('usage', {'model': pp.redact_secrets(str(message.get('gmsServedModel') or message.get('model') or 'auto')),
+                                             **tokens, 'cost_known': False})
+                state.manifest_usage_reported = True
         text = pp.assistant_text(rec)
         if text:
             state.final_text = text
@@ -726,7 +749,16 @@ def _make_tool_event_sink(conn, session_id: str) -> ToolEventSink:
     return _sink
 
 
-def _report_cost(cost_sink, model: str, usage: pp.UsageStats | None, *, agent_name: str = AGENT_NAME) -> None:
+def _report_cost(cost_sink, model: str, usage: pp.UsageStats | None, *, agent_name: str = AGENT_NAME,
+                 conn=None, session_id: str | None = None) -> None:
+    if usage is not None and manifest_config_from_env() is not None:
+        if conn is not None and session_id is not None:
+            append_event(conn, session_id=session_id, agent_name=agent_name, kind='usage', payload={
+                'model': model.removeprefix('manifest/'), 'input_tokens': usage.input_tokens,
+                'output_tokens': usage.output_tokens, 'cache_read_tokens': usage.cache_read_tokens,
+                'cache_write_tokens': usage.cache_write_tokens, 'cost_known': False,
+            })
+        return
     if cost_sink is None or usage is None:
         return
     try:
@@ -761,6 +793,19 @@ def _build_argv(
     jev_guidance: str | None = None,
     prior_leads_guidance: str | None = None,
 ) -> list[str]:
+    instruction_model = model
+    runtime_env = dict(workflow_files.env) if workflow_files else {}
+    manifest = manifest_config_from_env()
+    if manifest is not None:
+        from gmail_search.agents.pi_manifest import prepare_manifest
+
+        model, manifest_env = prepare_manifest(
+            manifest, _workspaces_root(), workspace, session_id, model,
+            workflow_files=workflow_files,
+        )
+        runtime_env.update(manifest_env)
+        runtime_env['GMS_MANIFEST_CONTEXT_WINDOW'] = str(context_window_for(instruction_model))
+        runtime_env['GMS_MANIFEST_SESSION_KEY'] = conversation_id or session_id
     return pp.build_pi_argv(
         container=pi_container(),
         session_id=session_id,
@@ -770,7 +815,7 @@ def _build_argv(
         model=model,
         thinking=pi_thinking(routed_thinking),
         system_prompt=render_instruction(
-            model,
+            instruction_model,
             workflow_profile="workflow" if workflow_files else "baseline",
             jev_guidance=jev_guidance,
             prior_leads_guidance=prior_leads_guidance,
@@ -778,8 +823,10 @@ def _build_argv(
         builtin_tools=pi_builtin_tools(),
         mcp_config_path=None if workflow_files else pi_mcp_config_path(),
         tmpdir=_in_container_tmpdir(workspace),
-        runtime_env=workflow_files.env if workflow_files else None,
+        runtime_env=runtime_env,
         skill_paths=[wf.SKILLS] if workflow_files else None,
+        passthrough_env=["MANIFEST_AGENT_KEY"] if manifest else None,
+        extra_extensions=["/opt/pi-workflow/manifest-provider.mjs"] if manifest else None,
     )
 
 
@@ -946,7 +993,11 @@ def _finish_ok(
 
 
 def _finish_error(conn, session_id: str, exc: BaseException) -> None:
-    logger.exception("pi_run failed for session %s: %s", session_id, exc)
+    if 'MANIFEST_AGENT_URL' in os.environ or 'MANIFEST_AGENT_KEY' in os.environ:
+        logger.warning('Pi Manifest chat failed: %s', type(exc).__name__)
+        exc = PiRpcError('Chat could not complete. Please try again.')
+    else:
+        logger.exception("pi_run failed for session %s: %s", session_id, exc)
     try:
         emit_error(conn, session_id, exc, agent_name=AGENT_NAME)
     except Exception:
@@ -989,12 +1040,13 @@ async def pi_run(
 
     async with _lock_for(conversation_id):
         turn_started_at = time.time()
-        resolved_model = model or pi_model()
+        resolved_model = model or 'auto'
         conn = get_connection(db_path)
         registered = False
         token_path: Path | None = None
         workflow_files: wf.WorkflowFiles | None = None
         try:
+            resolved_model = model or pi_model()
             profile = wf.resolve_profile(workflow_profile)
             effort_task = asyncio.create_task(_route_effort(question, workflow=(profile == "workflow")))
             try:
@@ -1037,8 +1089,8 @@ async def pi_run(
                 jev_guidance=jev_guidance,
                 prior_leads_guidance=prior_leads_guidance,
             )
-            if not workflow_files:
-                _report_cost(cost_sink, resolved_model, outcome.usage)
+            if not workflow_files and not outcome.manifest_usage_reported:
+                _report_cost(cost_sink, resolved_model, outcome.usage, conn=conn, session_id=session_id)
             side_calls = await _side_channel_tool_calls(session_id)
             _finish_ok(
                 conn,
@@ -1053,8 +1105,8 @@ async def pi_run(
         except Exception as exc:  # noqa: BLE001
             # A failed turn still costs money; PiTurnFailed carries the
             # usage drive_turn collected on its way out.
-            if not workflow_files:
-                _report_cost(cost_sink, resolved_model, getattr(exc, "usage", None))
+            if not workflow_files and not getattr(exc, 'manifest_usage_reported', False):
+                _report_cost(cost_sink, resolved_model, getattr(exc, "usage", None), conn=conn, session_id=session_id)
             _finish_error(conn, session_id, exc)
         finally:
             if workflow_files:
@@ -1063,9 +1115,9 @@ async def pi_run(
                     # Stats contain cumulative conversation and projected child usage.
                     # Per-turn trace accounting runs even after cancellation, once only.
                     for parent_model, usage in wf.parent_usage(records):
-                        _report_cost(cost_sink, parent_model, usage)
+                        _report_cost(cost_sink, parent_model, usage, conn=conn, session_id=session_id)
                     for child_model, usage in wf.child_usage(records):
-                        _report_cost(cost_sink, child_model, usage, agent_name="pi-child")
+                        _report_cost(cost_sink, child_model, usage, agent_name="pi-child", conn=conn, session_id=session_id)
                     for event in records:
                         append_event(conn, session_id=session_id, agent_name=AGENT_NAME, kind="workflow_event", payload=event)
                     append_event(conn, session_id=session_id, agent_name=AGENT_NAME, kind="workflow_trace_summary",

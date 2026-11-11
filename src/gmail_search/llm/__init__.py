@@ -22,6 +22,12 @@ def get_backend() -> Backend:
     stateless configuration). Lifecycle (spawn/teardown) is opt-in per
     backend via the context-manager protocol on the returned object.
     """
+    from gmail_search.manifest import manifest_config_from_env
+
+    if manifest_config_from_env() is not None:
+        from gmail_search.llm.manifest import ManifestBackend
+
+        return ManifestBackend()
     name = os.environ.get("LLM_BACKEND", "vllm").lower()
     if name == "ollama":
         from gmail_search.llm.ollama import OllamaBackend
@@ -39,3 +45,23 @@ def get_backend() -> Backend:
 
 
 __all__ = ["Backend", "get_backend"]
+
+
+def generate_background_text(prompt: str, *, json_format: bool = False) -> str:
+    """Generate background labels/rankings with unchanged legacy defaults."""
+    from gmail_search.manifest import manifest_config_from_env, manifest_complete
+
+    if manifest_config_from_env() is not None:
+        return manifest_complete(
+            [{"role": "user", "content": prompt}],
+            max_tokens=8192,
+            json_format=json_format,
+        )
+    from google import genai
+
+    api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
+    client = genai.Client(api_key=api_key) if api_key else genai.Client()
+    response = client.models.generate_content(
+        model="gemini-3.1-flash-lite-preview", contents=prompt
+    )
+    return response.text

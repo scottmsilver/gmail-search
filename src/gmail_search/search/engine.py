@@ -2,6 +2,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from gmail_search.llm import generate_background_text
+
 import numpy as np
 
 from gmail_search.embed.client import GeminiEmbedder
@@ -950,17 +952,7 @@ class SearchEngine:
         )
 
         try:
-            import os
-
-            from google import genai  # noqa: F811
-
-            api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-            client = genai.Client(api_key=api_key) if api_key else genai.Client()
-            response = client.models.generate_content(
-                model="gemini-3.1-flash-lite-preview",
-                contents=prompt,
-            )
-            text = response.text.strip()
+            text = generate_background_text(prompt).strip()
             # Parse the JSON array from response (handle markdown code blocks)
             if "```" in text:
                 text = text.split("```")[1]

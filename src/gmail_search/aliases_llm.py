@@ -101,6 +101,8 @@ def _scan_vocabulary(conn, uid: str) -> dict[str, dict]:
 
 
 def _ask_llm(backend, client, token: str, meta: dict) -> Optional[dict]:
+    from gmail_search.manifest import ManifestError
+
     ctx = "\n".join(f"- {c}" for c in meta["contexts"])
     user = f'Token: "{token.upper()}" (appears in {meta["caps_df"]} emails)\n\nEmail snippets:\n{ctx}'
     try:
@@ -112,6 +114,8 @@ def _ask_llm(backend, client, token: str, meta: dict) -> Optional[dict]:
         )
         content = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
         out = json.loads(content)
+    except ManifestError:
+        raise
     except Exception as e:  # noqa: BLE001 — one token failing must not sink the rebuild
         logger.warning("alias llm call failed for %r: %s", token, e)
         return None
@@ -212,13 +216,20 @@ def rebuild_term_aliases_llm(
     )
 
     aliases: dict[str, dict] = {}
-    with httpx.Client() as client:
-        with ThreadPoolExecutor(LLM_CONCURRENCY) as ex:
-            futs = {ex.submit(_ask_llm, backend, client, t, m): t for t, m in candidates}
-            for f in as_completed(futs):
-                out = f.result()
-                if out:
-                    aliases[futs[f]] = out
+    from gmail_search.manifest import ManifestError
+
+    try:
+        with httpx.Client(trust_env=False, follow_redirects=False) as client:
+            with ThreadPoolExecutor(LLM_CONCURRENCY) as ex:
+                futs = {ex.submit(_ask_llm, backend, client, t, m): t for t, m in candidates}
+                for f in as_completed(futs):
+                    out = f.result()
+                    if out:
+                        aliases[futs[f]] = out
+    except ManifestError:
+        conn.close()
+        logger.warning('Manifest alias rebuild unavailable; existing aliases left in place')
+        return -1
 
     # CORPUS GROUNDING: an expansion must occur somewhere in the user's own
     # mail as a phrase. This deterministically kills common-knowledge

@@ -298,3 +298,114 @@ async def test_revoked_capability_after_final_binding_does_not_publish(setup,mon
     with pytest.raises(AccessDenied):
         await task
     assert spend(setup[0])==(0,49)
+
+
+@pytest.mark.asyncio
+async def test_manifest_transport_retains_lifecycle_permutation_and_actual_charge(setup,monkeypatch):
+    import httpx
+    monkeypatch.setenv('MANIFEST_AGENT_URL','https://router.example')
+    monkeypatch.setenv('MANIFEST_AGENT_KEY','mnfst_test_secret')
+    monkeypatch.setenv('MANIFEST_ALLOWED_MODELS','google/approved')
+    requests=[]
+    def handle(request):
+        requests.append(request)
+        assert spend(setup[0])==(2293760,0)
+        return httpx.Response(200,json={'choices':[{'finish_reason':'stop','message':{'content':'{"order":[2,0,1]}'}}],
+            'usage':{'prompt_tokens':11,'completion_tokens':9,'total_tokens':20}},
+            headers={'x-manifest-provider':'google','x-manifest-model':'approved'})
+    transport=reranker.GeminiRerankerHTTPTransport(None,transport=httpx.MockTransport(handle))
+    try:
+        assert await call(service(setup,transport),setup)==('thread-secret-2','thread-secret-0','thread-secret-1')
+    finally:
+        await transport.aclose()
+    assert str(requests[0].url)=='https://router.example/v1/chat/completions'
+    assert requests[0].headers['Authorization']=='Bearer mnfst_test_secret'
+    body=json.loads(requests[0].content)
+    assert body['model']=='auto' and body['max_tokens']==512
+    # Gemini's translated responseSchema only accepts string enums.
+    # The existing result parser still enforces the complete ordinal permutation.
+    items=body['response_format']['json_schema']['schema']['properties']['order']['items']
+    assert items=={'type':'integer','minimum':0,'maximum':2}
+    assert requests[0].headers['x-manifest-tier']=='fast'
+    assert 'thread-secret' not in json.dumps(body)
+    assert spend(setup[0])==(0,49)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changes',[
+    {'choices':[{'finish_reason':'length','message':{'content':'{"order":[2,0,1]}'}}]},
+    {'choices':[{'finish_reason':'stop','message':{'content':'[🦚 Manifest M001] error'}}]},
+    {'choices':[{'finish_reason':'stop','message':{'content':'{"order":[0,0,1]}'}}]},
+])
+async def test_manifest_invalid_response_keeps_full_reservation(setup,monkeypatch,changes):
+    import httpx
+    monkeypatch.setenv('MANIFEST_AGENT_URL','https://router.example')
+    monkeypatch.setenv('MANIFEST_AGENT_KEY','mnfst_test_secret')
+    payload={'usage':{'prompt_tokens':11,'completion_tokens':9,'total_tokens':20},**changes}
+    transport=reranker.GeminiRerankerHTTPTransport(None,transport=httpx.MockTransport(lambda r:httpx.Response(200,json=payload)))
+    try:
+        with pytest.raises(reranker.RerankingUnavailable):
+            await call(service(setup,transport),setup)
+    finally:
+        await transport.aclose()
+    assert spend(setup[0])==(0,2293760)
+
+
+@pytest.mark.parametrize('usage,expected',[
+    ({'prompt_tokens':11,'completion_tokens':600,'total_tokens':611,
+      'prompt_tokens_details':{'cached_tokens':10},'completion_tokens_details':{'reasoning_tokens':591}},1822),
+    ({'prompt_tokens':11,'completion_tokens':9,'total_tokens':19},2293760),
+    ({'prompt_tokens':True,'completion_tokens':9,'total_tokens':10},2293760),
+    ({'prompt_tokens':11,'completion_tokens':9,'total_tokens':20,'prompt_tokens_details':{'cached_tokens':12}},2293760),
+    (None,2293760),
+])
+def test_manifest_usage_never_discounts_cached_or_reasoning_tokens(setup,usage,expected):
+    svc=service(setup,Transport(response()))
+    assert svc._charge(reranker._manifest_usage(usage))==expected
+
+
+@pytest.mark.asyncio
+async def test_manifest_cancel_closes_response_and_settles_full_reservation(setup,monkeypatch):
+    import httpx
+    monkeypatch.setenv('MANIFEST_AGENT_URL','https://router.example')
+    monkeypatch.setenv('MANIFEST_AGENT_KEY','mnfst_test_secret')
+    started=asyncio.Event(); closed=asyncio.Event()
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            started.set()
+            yield b'{'
+            await asyncio.Event().wait()
+        async def aclose(self):
+            closed.set()
+    transport=reranker.GeminiRerankerHTTPTransport(None,transport=httpx.MockTransport(
+        lambda request:httpx.Response(200,stream=Body())))
+    admission=DataAdmission(global_concurrency=1,owner_concurrency=1)
+    task=asyncio.create_task(call(service(setup,transport,admission),setup))
+    try:
+        await asyncio.wait_for(started.wait(),1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set() and not admission.active
+        assert spend(setup[0])==(0,2293760)
+    finally:
+        await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_manifest_config_change_never_falls_back_to_raw_provider(monkeypatch):
+    import httpx
+    monkeypatch.delenv('MANIFEST_AGENT_URL',raising=False)
+    monkeypatch.delenv('MANIFEST_AGENT_KEY',raising=False)
+    requests=[]
+    transport=reranker.GeminiRerankerHTTPTransport('raw-test-key',transport=httpx.MockTransport(
+        lambda request:requests.append(request)))
+    monkeypatch.setenv('MANIFEST_AGENT_URL','https://router.example')
+    _,body=reranker._snapshot('query',threads())
+    try:
+        with pytest.raises(RuntimeError):
+            async with transport.stream(url=reranker.ENDPOINT,body=body,follow_redirects=False):
+                pytest.fail('configuration changed')
+        assert not requests
+    finally:
+        await transport.aclose()

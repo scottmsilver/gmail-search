@@ -6,6 +6,7 @@ No guest route, tools, model/URL selection, retry, cache or production defaults.
 """
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+import copy
 import json
 
 import httpx
@@ -208,6 +209,27 @@ def _usage(usage):
     return inputs,candidates+thoughts
 
 
+def _manifest_usage(usage):
+    """Count whole prompts and all completion/reasoning tokens conservatively."""
+    if not isinstance(usage, dict):
+        return None
+    inputs, outputs, total = (usage.get(k) for k in ('prompt_tokens','completion_tokens','total_tokens'))
+    if (any(type(v) is not int for v in (inputs,outputs,total))
+            or not 1 <= inputs <= _INPUT_CEILING or not 1 <= outputs <= _OUTPUT_CEILING
+            or total != inputs + outputs):
+        return None
+    for key, field, ceiling in (('prompt_tokens_details','cached_tokens',inputs),
+                                ('completion_tokens_details','reasoning_tokens',outputs)):
+        if key in usage:
+            details=usage[key]
+            if (not isinstance(details,dict) or type(details.get(field,0)) is not int
+                    or not 0 <= details.get(field,0) <= ceiling):
+                return None
+    candidates=min(outputs,512)
+    return {'promptTokenCount':inputs,'candidatesTokenCount':candidates,
+            'thoughtsTokenCount':outputs-candidates,'totalTokenCount':total}
+
+
 class GeminiThreadReranker(_SearchProvider):
     profile_type=GeminiRerankerProfile
     error_type=RerankingUnavailable
@@ -237,6 +259,11 @@ class GeminiThreadReranker(_SearchProvider):
 class GeminiRerankerHTTPTransport:
     """Fixed authenticated HTTP transport; mock transport is trusted test input."""
     def __init__(self,api_key,*,transport=None):
+        from gmail_search.manifest import manifest_config_from_env
+
+        self._manifest=manifest_config_from_env()
+        if self._manifest is not None:
+            api_key=self._manifest.api_key
         if type(api_key) is not str or not api_key or len(api_key)>4096 or not api_key.isascii() or any(ord(c)<33 or ord(c)>126 for c in api_key):
             raise ValueError('Invalid provider credential')
         self._key=api_key
@@ -246,6 +273,10 @@ class GeminiRerankerHTTPTransport:
 
     @asynccontextmanager
     async def stream(self,*,url,body,follow_redirects):
+        from gmail_search.manifest import manifest_config_from_env
+
+        if manifest_config_from_env() != self._manifest:
+            raise RerankingUnavailable()
         if url!=ENDPOINT or follow_redirects is not False:
             raise RerankingUnavailable()
         try:
@@ -272,6 +303,10 @@ class GeminiRerankerHTTPTransport:
             encoded=json.dumps(body,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
             if len(encoded)>_MAX_REQUEST:
                 raise RerankingUnavailable()
+            if self._manifest is not None:
+                async with self._manifest_stream(body) as result:
+                    yield result
+                return
             async with self._client.stream('POST',ENDPOINT,content=encoded,headers={
                     'x-goog-api-key':self._key,'Content-Type':'application/json',
                     'Accept':'application/json','Accept-Encoding':'identity'}) as response:
@@ -285,6 +320,44 @@ class GeminiRerankerHTTPTransport:
                 yield Stream()
         except (httpx.HTTPError,KeyError,IndexError,TypeError,ValueError):
             raise RerankingUnavailable() from None
+
+    @asynccontextmanager
+    async def _manifest_stream(self, body):
+        from gmail_search.manifest import manifest_request, validate_manifest_response
+
+        schema=copy.deepcopy(body['generationConfig']['responseJsonSchema'])
+        items=schema['properties']['order']['items']
+        ordinals=items.pop('enum')
+        items.update(minimum=0,maximum=len(ordinals)-1)
+        config, request, headers = manifest_request([
+            {'role': 'system', 'content': _SYSTEM},
+            {'role': 'user', 'content': body['contents'][0]['parts'][0]['text']},
+        ], max_tokens=512, schema=schema)
+        if config != self._manifest:
+            raise RerankingUnavailable()
+        async with self._client.stream('POST',config.chat_url,json=request,headers=headers,
+                                       follow_redirects=False) as response:
+            if response.status_code != 200:
+                raise RerankingUnavailable()
+            chunks=[]; size=0
+            async for chunk in response.aiter_bytes(chunk_size=65536):
+                size += len(chunk)
+                if size > 256*1024:
+                    raise RerankingUnavailable()
+                chunks.append(chunk)
+            payload=validate_manifest_response(_json(b''.join(chunks)),response.headers,config)
+            translated={'modelVersion':MODEL,'candidates':[{'index':0,'finishReason':'STOP',
+                'content':{'role':'model','parts':[{'text':payload['choices'][0]['message']['content']}]}}]}
+            usage=_manifest_usage(payload.get('usage'))
+            if usage is not None:
+                translated['usageMetadata']=usage
+            encoded=json.dumps(translated,ensure_ascii=False,separators=(',',':')).encode()
+            class Stream:
+                status_code=200
+                async def __aiter__(self):
+                    for offset in range(0,len(encoded),65536):
+                        yield encoded[offset:offset+65536]
+            yield Stream()
 
     async def aclose(self):
         await _finish(self._client.aclose())

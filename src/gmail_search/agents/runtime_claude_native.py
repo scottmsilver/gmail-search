@@ -13,6 +13,7 @@ existing _real_run branching.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -160,10 +161,13 @@ def _build_native_agent(model: str | None) -> SimpleNamespace:
     """Build the lightweight agent object `claudebox_invoke` consumes.
     Matches the shape `_resolve_model` + `_instruction_with_session_binding`
     expect: `name`, `model`, `instruction`."""
+    from gmail_search.manifest import manifest_config_from_env
+
     return SimpleNamespace(
         name="claude_native",
         instruction=NATIVE_INSTRUCTION,
-        model=model or "sonnet",
+        model=model or ((os.environ.get('MANIFEST_MODEL') or 'auto')
+                        if manifest_config_from_env() is not None else "sonnet"),
     )
 
 
@@ -279,7 +283,11 @@ async def native_run(
         _emit_writer_and_final(conn, session_id, final_text, elapsed_ms=elapsed_ms)
         finalize_session(conn, session_id, status="done", final_answer=final_text)
     except Exception as exc:  # noqa: BLE001
-        logger.exception(f"native_run failed for session {session_id}: {exc}")
+        if 'MANIFEST_AGENT_URL' in os.environ or 'MANIFEST_AGENT_KEY' in os.environ:
+            logger.warning('Native Manifest chat failed: %s', type(exc).__name__)
+            exc = RuntimeError('Chat could not complete. Please try again.')
+        else:
+            logger.exception(f"native_run failed for session {session_id}: {exc}")
         try:
             _emit_error(conn, session_id, exc)
         except Exception:

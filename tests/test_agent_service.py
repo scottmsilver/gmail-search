@@ -458,7 +458,8 @@ def test_history_preamble_skips_non_text_blocks():
     # turn, which is enough to establish topic context.
 
 
-def test_pi_cost_sink_forwards_cache_counts_to_the_ledger(monkeypatch, tmp_path):
+@pytest.mark.parametrize('cost_known', [True, False])
+def test_pi_cost_sink_forwards_cache_counts_to_the_ledger(monkeypatch, tmp_path, cost_known):
     """Regression, 2026-09-04: runtime_pi._report_cost has always sent
     cache_read_tokens / cache_write_tokens, but the service closure
     swallowed them in **extra and called record_agent_cost without them,
@@ -487,6 +488,7 @@ def test_pi_cost_sink_forwards_cache_counts_to_the_ledger(monkeypatch, tmp_path)
             usd_override=0.93146,
             cache_read_tokens=3_483_568,
             cache_write_tokens=17,
+            cost_known=cost_known,
         )
 
     import gmail_search.agents.runtime_pi as rp
@@ -517,6 +519,9 @@ def test_pi_cost_sink_forwards_cache_counts_to_the_ledger(monkeypatch, tmp_path)
 
     asyncio.run(consume())
 
+    if not cost_known:
+        assert captured == {}, 'Unknown router cost must not use a guessed provider price'
+        return
     assert captured.get("cache_read_tokens") == 3_483_568
     assert captured.get("cache_write_tokens") == 17
     assert captured.get("input_tokens") == 759_360
