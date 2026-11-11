@@ -10,7 +10,7 @@ import { ChatLogger } from "@/lib/chatLog";
 import { authenticatedCaller, unauthenticated, privateHeaders } from "@/lib/requestSecurity";
 
 import { rejectUnsafeOrigin, backendOriginHeaders } from "@/lib/originSecurity";
-import { servedChoice } from "@/lib/deepModels";
+import { requestedServedChoice } from "@/lib/deepModels";
 
 export const runtime = "nodejs";
 export const maxDuration = 1800;
@@ -415,7 +415,7 @@ async function handlePOST(req: NextRequest) {
     deep_backend?: DeepBackend; conversation_id?: string;
   };
   const served = caller.deepModels;
-  if ((restricted || served) && body.battle) return Response.json({error: "Battle mode is unavailable on the public app"}, {status: 400});
+  if ((restricted || (served && process.env.GMS_FULL_WORKER_ROUTES === "1")) && body.battle) return Response.json({error: "Battle mode is unavailable on the public app"}, {status: 400});
   const messages = body.messages;
   if (!Array.isArray(messages) || !messages.length) {
     return Response.json({error: "messages required"}, {status: 400});
@@ -427,7 +427,8 @@ async function handlePOST(req: NextRequest) {
   if (!question.trim()) return Response.json({error: "question required"}, {status: 400});
   if (isPublicMode() && (question.length > 16000 || messages.length > 100)) return Response.json({error: "Chat request too large"}, {status: 413});
   // The server-reported served table wins: its choice is what actually runs.
-  const servedPick = served && servedChoice(served, body.deep_backend, body.model);
+  const servedPick = served && requestedServedChoice(served, body.deep_backend, body.model);
+  if(served && !servedPick) return Response.json({error:"Selected model or backend is unavailable"},{status:400});
   const backend: DeepBackend = servedPick ? servedPick.backend : restricted ? "pi" : ["claude_code", "pi"].includes(body.deep_backend ?? "")
     ? body.deep_backend! : "pi";
   const models = availableModelsFor(backend);
@@ -444,7 +445,10 @@ async function handlePOST(req: NextRequest) {
     question, conversationId, loggerId: logger.id, loggerPath: logger.path, ownerId, messages, model, deepBackend: backend, cookie, signal: req.signal,
   })});
 
-  const [variantA, variantB] = pickTwoRandomVariants();
+  let variants;
+  try {variants=pickTwoRandomVariants(served);}
+  catch {return Response.json({error:"Two served battle models are required"},{status:400});}
+  const [variantA, variantB] = variants;
   const id = `battle-${logger.id}`;
   const stream = createUIMessageStream({execute: async ({writer}) => {
     let a = emptyBattleSide();

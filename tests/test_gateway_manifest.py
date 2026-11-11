@@ -167,3 +167,66 @@ async def test_manifest_service_reserves_before_dispatch_and_settles_cache_or_fa
         else:
             assert await task
     assert closed and spend()==(0,135 if outcome=='success' else 215 if outcome=='cache_write' else 750)
+
+
+def test_catalog_profile_is_exact_and_uses_its_context_and_price_bounds(tmp_path):
+    from gmail_search.gateway.manifest import ManifestRunService,manifest_binders
+    from gmail_search.manifest_catalog import parse_catalog
+    from test_manifest_catalog import catalog,changed
+    choice=parse_catalog(catalog(changed(context_window=32768,input_price_per_token=.00015,
+        output_price_per_token=.0006)))[0]
+    registry=Registry(tmp_path/'registry.sqlite',is_active=lambda _:True)
+    budget=registry.create_budget('alice',10**9)
+    lease=registry.start_run('alice','chat',request_key='start',budget_id=budget)
+    captured=[]
+    transport=SimpleNamespace(for_profile=lambda **kwargs:captured.append(kwargs) or kwargs)
+    service=ManifestRunService(Capabilities(registry),transport,routes=routes(),catalog=(choice,))
+    binders=manifest_binders(service,SimpleNamespace(input_units_per_token=5,output_units_per_token=25),None)
+    binders[choice.runtime](lease.run_id)
+    profile=service.profile(lease.run_id)
+    assert profile.model=='auto' and profile.route_model==choice.id
+    assert profile.allowed_models==(choice.id,) and profile.tier is None and profile.escalation_step is None
+    assert profile.input_token_limit==65536 and profile.output_token_limit==4096
+    assert (profile.input_units_per_token,profile.output_units_per_token)==(150,600)
+    assert service._compile({'model':'auto','messages':[{'role':'user','content':'hello'}],
+        'max_tokens':10,'stream':True},profile)['model']=='auto'
+    service._transport_for(profile)
+    assert captured[0]['route_model']==choice.id and captured[0]['input_limit']==32768
+    with pytest.raises(ValueError):
+        service._compile({'model':choice.id,'messages':[{'role':'user','content':'hello'}],
+            'max_tokens':10,'stream':True},profile)
+
+
+@pytest.mark.parametrize('changes',[
+    {'route_model':'openai/arbitrary'}, {'tier':'fast'}, {'escalation_step':2},
+    {'allowed_models':('openai/gpt-test','openai/other')},
+])
+def test_explicit_profile_cannot_select_another_model_or_enable_tier_fallback(changes):
+    from gmail_search.gateway.manifest import ManifestProfile
+    from gmail_search.gateway.registry import AccessDenied
+    values=dict(model='auto',input_token_limit=200000,output_token_limit=4096,
+        input_units_per_token=5,output_units_per_token=25,client_profile='pi-1.5.0',
+        route_model='openai/gpt-test',allowed_models=('openai/gpt-test',))
+    values.update(changes)
+    with pytest.raises(AccessDenied):ManifestProfile(**values)
+
+
+def test_catalog_selection_cannot_bind_unapproved_or_underfunded_profile(tmp_path):
+    from dataclasses import replace
+    from gmail_search.gateway.manifest import ManifestProfile,ManifestRunService
+    from gmail_search.gateway.registry import AccessDenied
+    from gmail_search.manifest_catalog import parse_catalog
+    from test_manifest_catalog import catalog,row
+    choice=parse_catalog(catalog(row()))[0]
+    registry=Registry(tmp_path/'registry.sqlite',is_active=lambda _:True)
+    budget=registry.create_budget('alice',10**9)
+    lease=registry.start_run('alice','chat',request_key='start',budget_id=budget)
+    profile=ManifestProfile(model='auto',route_model=choice.id,allowed_models=(choice.id,),
+        input_token_limit=2*choice.context_window,output_token_limit=choice.max_output_tokens,
+        input_units_per_token=choice.input_units_per_token,output_units_per_token=choice.output_units_per_token,
+        client_profile='pi-1.5.0')
+    service=ManifestRunService(Capabilities(registry),object(),routes=routes())
+    with pytest.raises(AccessDenied):service.bind_profile(lease.run_id,profile)
+    service=ManifestRunService(Capabilities(registry),object(),routes=routes(),catalog=(choice,))
+    for altered in (replace(profile,input_units_per_token=1),replace(profile,input_token_limit=100)):
+        with pytest.raises(AccessDenied):service.bind_profile(lease.run_id,altered)

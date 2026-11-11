@@ -47,11 +47,14 @@ const newConversationId = () =>
 
 export default function Page() {
   const { publicMode, fullWorkerMode, fullRuntime, deepModels } = useAuth();
-  // Server-reported served models: send the picker's served choice, never battles.
+  // Send the same catalog choice the picker displays. Isolated workers still
+  // run one VM at a time; full-runtime owners retain their existing battles.
   const deepModelsRef = useRef(deepModels);
   deepModelsRef.current = deepModels;
   const fullWorkerModeRef = useRef(fullWorkerMode);
   fullWorkerModeRef.current = fullWorkerMode;
+  const fullRuntimeRef = useRef(fullRuntime);
+  fullRuntimeRef.current = fullRuntime;
   // Restricted only when the deployment is public AND the server has not
   // reported this user as capable.
   const publicModeRef = useRef(publicMode && !fullRuntime && !deepModels);
@@ -101,7 +104,8 @@ export default function Page() {
           const s = getChatSettings();
           const served = deepModelsRef.current && servedChoice(deepModelsRef.current, s.deepBackend, s.model);
           if (served) return {
-            model: served.model, battle: false, deep_backend: served.backend,
+            model: served.model, battle: fullRuntimeRef.current === true && !fullWorkerModeRef.current && s.battleMode,
+            deep_backend: served.backend,
             conversation_id: conversationIdRef.current,
           };
           return {

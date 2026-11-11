@@ -8,6 +8,7 @@ ownership in the same store used by the trusted answer persistence callback.
 import asyncio
 import json
 import re
+from collections.abc import Mapping
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, HTTPException, Request
@@ -16,6 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from gmail_search.gateway.browser_runs import WorkerBusy, event_frame
 from gmail_search.gateway.manifest import RUNTIME_ALIASES
 from gmail_search.gateway.event_http import _settled_call
+from gmail_search.manifest import canonical_manifest_model
 from .identity_store import IdentityDenied
 from .public import SESSION_COOKIE
 from .result_routes import _ResultRoute
@@ -45,31 +47,57 @@ MODEL_ALIASES = {'openrouter/google/gemini-3.8-flash': 'google/gemini-3.8-flash'
                  'anthropic/claude-sonnet-4.6': 'anthropic/claude-sonnet-4-6'}
 
 
-def _served(runtimes):
+def _choice_table(model_choices):
+    if model_choices is None:
+        return {}
+    if not isinstance(model_choices, Mapping) or set(model_choices)-set(SERVED_MODELS):
+        raise ValueError('Invalid model choices')
+    choices={}
+    for backend, rows in model_choices.items():
+        if type(rows) not in (tuple,list) or len(rows)>513:
+            raise ValueError('Invalid model choices')
+        pairs=[];seen=set()
+        for row in rows:
+            if type(row) not in (tuple,list) or len(row)!=2:
+                raise ValueError('Invalid model choices')
+            model,runtime=row
+            if (type(model) is not str or not re.fullmatch(r'[A-Za-z0-9_./:-]{1,256}',model)
+                    or '..' in model or model in seen or type(runtime) is not str
+                    or not re.fullmatch(r'[a-z][a-z0-9_]{0,79}',runtime)):
+                raise ValueError('Invalid model choices')
+            seen.add(model);pairs.append((model,runtime))
+        choices[backend]=tuple(sorted(pairs,key=lambda pair:pair[0]!='auto'))
+    return choices
+
+
+def _served(runtimes, model_choices=None):
     """The table limited to runtimes this deployment can launch (None: all)."""
     def available(runtime):
         if runtimes is None or runtime in runtimes:return runtime
         routed=RUNTIME_ALIASES.get(runtime)
         return routed if routed in runtimes else None
+    source={**SERVED_MODELS,**_choice_table(model_choices)}
     table = {backend: tuple((model, selected) for model, runtime in pairs if (selected:=available(runtime)))
-             for backend, pairs in SERVED_MODELS.items()}
-    if runtimes is not None and 'pi_manifest' in runtimes:
+             for backend, pairs in source.items()}
+    if (runtimes is not None and 'pi_manifest' in runtimes
+            and not any(model=='auto' for model,_ in table.get('pi',()))):
         table['pi']=(('auto','pi_manifest'),)+table.get('pi',())
     return {backend: pairs for backend, pairs in table.items() if pairs}
 
 
-def deep_models(runtimes=None):
-    return {backend: [model for model, _ in pairs] for backend, pairs in _served(runtimes).items()}
+def deep_models(runtimes=None, *, model_choices=None):
+    return {backend: [model for model, _ in pairs] for backend, pairs in _served(runtimes,model_choices).items()}
 
 
-def _runtime(backend, model, runtimes=None):
+def _runtime(backend, model, runtimes=None, *, model_choices=None):
     """The guest runtime for the browser's (backend, model), or None if not served."""
-    served = _served(runtimes)
+    served = _served(runtimes,model_choices)
     pairs = served.get('pi' if backend is None else backend) if type(backend) in (str, type(None)) else None
     if not pairs or not (model is None or type(model) is str):
         return None
     model = pairs[0][0] if model is None else MODEL_ALIASES.get(model, model)
-    return dict(pairs).get(model)
+    models=dict(pairs)
+    return models.get(model) or models.get(canonical_manifest_model(model))
 
 
 def _frame(kind, payload):
@@ -91,7 +119,8 @@ def _object(pairs):
     return result
 
 
-def create_run_router(identities, runs, *, origin, claim_conversation, runtimes=None):
+def create_run_router(identities, runs, *, origin, claim_conversation, runtimes=None, model_choices=None):
+    model_choices=None if model_choices is None else _choice_table(model_choices)
     parsed = urlsplit(origin)
     if (parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password
             or parsed.path or parsed.query or parsed.fragment or not callable(claim_conversation)):
@@ -194,7 +223,7 @@ def create_run_router(identities, runs, *, origin, claim_conversation, runtimes=
     async def analyze(request: Request):
         account = await session(request)
         value = await body(request,account)
-        runtime = _runtime(value.get('backend'), value.get('model'), runtimes)
+        runtime = _runtime(value.get('backend'), value.get('model'), runtimes,model_choices=model_choices)
         if set(value)-{'question','conversation_id','backend','model'} or runtime is None:
             raise HTTPException(400,'Unsupported run parameters')
         conversation = _conversation(value.get('conversation_id'))

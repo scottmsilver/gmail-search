@@ -2,6 +2,7 @@
 import hashlib
 import io
 import json
+import re
 import threading
 import time
 import uuid
@@ -24,6 +25,17 @@ GUEST_PROFILES={'pi':'mail-agent-pi-v1','pi_gemini':'mail-agent-pi-gemini-v1',
     'pi_sonnet_5_5':'mail-agent-pi-sonnet-5-5-v1','pi_sonnet_4_6':'mail-agent-pi-sonnet-4-6-v1',
     'claude':'mail-agent-claude-v1'}
 GUEST_PROFILES.update({runtime:'mail-agent-pi-manifest-v1' for runtime in RUNTIME_TIERS})
+
+
+def guest_profile_for(runtime):
+    """Resolve a trusted runtime without making catalog entries global state."""
+    if type(runtime) is not str:
+        raise AccessDenied()
+    profile=GUEST_PROFILES.get(runtime)
+    if profile is not None:return profile
+    if re.fullmatch(r'pi_manifest_model_[0-9a-f]{24}',runtime):
+        return 'mail-agent-pi-manifest-v1'
+    raise AccessDenied()
 
 
 def context(lease):
@@ -60,18 +72,37 @@ def validate_workspace_credential(value):
             or 'https://www.googleapis.com/auth/drive.readonly' not in scopes):raise ValueError()
 
 
+def validate_inference_limits(value):
+    """Only bounded local model metadata, never provider selection or secrets."""
+    if type(value) is not dict or set(value)!={'context_window','max_output_tokens','reasoning','adaptive_thinking','input_modalities'}:
+        raise ValueError()
+    context,output,modalities=value['context_window'],value['max_output_tokens'],value['input_modalities']
+    if (type(context) is not int or not 1<=context<=16777216
+            or type(output) is not int or not 1<=output<=min(16384,context)
+            or type(value['reasoning']) is not bool
+            or type(value['adaptive_thinking']) is not bool
+            or type(modalities) is not list or not 1<=len(modalities)<=2
+            or any(type(item) is not str or item not in ('text','image') for item in modalities)
+            or 'text' not in modalities or len(set(modalities))!=len(modalities)):
+        raise ValueError()
+
+
 def validate_bootstrap(packet,prompt,runtime='pi'):
-    if runtime not in GUEST_PROFILES:raise AccessDenied()
+    profile=guest_profile_for(runtime)
     if type(packet) is not bytes or not 4<len(packet)<=rpc.MAX_INPUT or int.from_bytes(packet[:4],'big')!=len(packet)-4:raise AccessDenied()
     try:
         value=json.loads(packet[4:],object_pairs_hook=rpc.pairs)
         keys={'version','profile','prompt','tool_config','inference_capability','events_capability'}
-        if (type(value) is not dict or type(value.get('version')) is not int or value['version'] not in (1,2)
-            or set(value)!=(keys if value['version']==1 else keys|{'workspace_credential'})
-            or (value['version']==2 and runtime=='claude') or value['profile']!=GUEST_PROFILES[runtime]
+        if type(value) is not dict or type(value.get('version')) is not int or value['version'] not in (1,2,3):raise ValueError()
+        version=value['version']
+        expected=keys if version==1 else keys|{'workspace_credential'} if version==2 else keys|{'inference_limits'}|({'workspace_credential'} if 'workspace_credential' in value else set())
+        if (set(value)!=expected
+            or (version==2 and runtime=='claude') or value['profile']!=profile
+            or (version==3 and profile!='mail-agent-pi-manifest-v1')
             or value['prompt'] not in allowed_prompts(prompt)):raise ValueError()
+        if version==3:validate_inference_limits(value['inference_limits'])
         if type(prompt) is not str or not prompt.strip() or '\x00' in prompt or len(prompt.encode())>16384:raise ValueError()
-        if value['version']==2:validate_workspace_credential(value['workspace_credential'])
+        if 'workspace_credential' in value:validate_workspace_credential(value['workspace_credential'])
         cfg=value['tool_config']
         if type(cfg) is not dict or set(cfg)!={'version','tool_profile','capabilities'} or type(cfg['version']) is not int or cfg['version']!=3 or cfg['tool_profile']!='mail-raw-mcp-v3':raise ValueError()
         caps=cfg['capabilities']

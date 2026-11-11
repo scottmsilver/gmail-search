@@ -16,10 +16,66 @@ def manifest(monkeypatch, tmp_path):
     monkeypatch.setenv('GMAIL_PI_WORKSPACES_ROOT', str(tmp_path))
     monkeypatch.delenv('GMAIL_PI_MODEL', raising=False)
     monkeypatch.delenv('MANIFEST_MODEL', raising=False)
+    monkeypatch.delenv('MANIFEST_MODEL_CATALOG', raising=False)
+    monkeypatch.delenv('MANIFEST_ALLOWED_MODELS', raising=False)
     async def no_effort(*args, **kwargs):
         return None, None
     monkeypatch.setattr(rp, '_route_effort', no_effort)
     return tmp_path
+
+
+def _catalog(manifest, monkeypatch, *, reasoning=False, provider='openai', model='catalog-test'):
+    value={'models':[{'provider':provider,'model':model,'context_window':32768,
+        'max_output_tokens':2048,'capabilities':['text','tools','stream'],
+        'capability_reasoning':reasoning,'input_modalities':['text'],
+        'input_price_per_token':0.000001,'output_price_per_token':0.000002}]}
+    path=manifest/'catalog.json';path.write_text(json.dumps(value));path.chmod(0o600)
+    monkeypatch.setenv('MANIFEST_MODEL_CATALOG',str(path))
+    monkeypatch.setenv('MANIFEST_ALLOWED_MODELS',provider+'/'+model)
+    return provider+'/'+model
+
+
+@pytest.mark.parametrize('workflow',[False,True])
+def test_owner_catalog_uses_bounded_metadata_and_disables_unsupported_thinking(manifest,monkeypatch,workflow):
+    selected=_catalog(manifest,monkeypatch)
+    monkeypatch.setenv('GMAIL_PI_CONTEXT_WINDOW','999999')
+    monkeypatch.setenv('GMAIL_PI_THINKING','high')
+    assert rp.context_window_for(selected)==32768
+    files=wf.prepare_workflow(manifest,'work','s1') if workflow else None
+    argv=rp._build_argv('s1','work',None,selected,workflow_files=files)
+    env=dict(part.split('=',1) for part in argv if part.startswith('GMS_') and '=' in part)
+    assert env['GMS_MANIFEST_CONTEXT_WINDOW']=='32768'
+    assert json.loads(env['GMS_MANIFEST_INFERENCE_LIMITS'])=={
+        'context_window':32768,'max_output_tokens':2048,'reasoning':False,
+        'input_modalities':['text'],'adaptive_thinking':True}
+    assert argv[argv.index('--thinking')+1]=='off'
+    assert 'mnfst_owner_test_only' not in env['GMS_MANIFEST_INFERENCE_LIMITS']
+
+
+@pytest.mark.parametrize('provider,model,adaptive',[
+    ('openai','catalog-test',True),('anthropic','claude-sonnet-4-5',False)])
+def test_owner_catalog_reasoning_is_model_specific(manifest,monkeypatch,provider,model,adaptive):
+    selected=_catalog(manifest,monkeypatch,reasoning=True,provider=provider,model=model)
+    argv=rp._build_argv('s1','work',None,selected)
+    env=dict(part.split('=',1) for part in argv if part.startswith('GMS_') and '=' in part)
+    limits=json.loads(env['GMS_MANIFEST_INFERENCE_LIMITS'])
+    assert limits['reasoning'] is True and limits['adaptive_thinking'] is adaptive
+    assert argv[argv.index('--thinking')+1]=='medium'
+
+
+def test_owner_catalog_requires_identity_approval_before_writing_config(manifest,monkeypatch):
+    selected=_catalog(manifest,monkeypatch)
+    monkeypatch.delenv('MANIFEST_ALLOWED_MODELS')
+    with pytest.raises(ValueError):rp._build_argv('s1','work',None,selected)
+    assert not (manifest/'work/.manifest/s1/agent').exists()
+
+
+def test_owner_catalog_does_not_change_auto_or_legacy_config(manifest,monkeypatch):
+    _catalog(manifest,monkeypatch)
+    monkeypatch.setenv('MANIFEST_ALLOWED_MODELS','openai/catalog-test,anthropic/legacy')
+    for session,selected in [('s1','auto'),('s2','anthropic/legacy')]:
+        argv=rp._build_argv(session,'work',None,selected)
+        assert not any(part.startswith('GMS_MANIFEST_INFERENCE_LIMITS=') for part in argv)
 
 
 def test_manifest_default_and_explicit_models(manifest, monkeypatch):

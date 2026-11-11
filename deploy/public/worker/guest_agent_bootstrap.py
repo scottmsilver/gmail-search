@@ -48,15 +48,34 @@ def validate_workspace_credential(value):
             or 'https://www.googleapis.com/auth/drive.readonly' not in scopes):raise ValueError()
 
 
+def validate_inference_limits(value):
+    """Bounded metadata for the fixed local Manifest model, without a route."""
+    if type(value) is not dict or set(value)!={'context_window','max_output_tokens','reasoning','adaptive_thinking','input_modalities'}:
+        raise ValueError()
+    context,output,modalities=value['context_window'],value['max_output_tokens'],value['input_modalities']
+    if (type(context) is not int or not 1<=context<=16777216
+            or type(output) is not int or not 1<=output<=min(16384,context)
+            or type(value['reasoning']) is not bool
+            or type(value['adaptive_thinking']) is not bool
+            or type(modalities) is not list or not 1<=len(modalities)<=2
+            or any(type(item) is not str or item not in ('text','image') for item in modalities)
+            or 'text' not in modalities or len(set(modalities))!=len(modalities)):
+        raise ValueError()
+
+
 def validate_config(value):
     try:
         keys={'version','profile','prompt','tool_config','inference_capability','events_capability'}
         if (type(value) is not dict or type(value.get('version')) is not int
-                or value['version'] not in (1,2) or value.get('profile') not in PROFILES
-                or set(value)!=(keys if value['version']==1 else keys|{'workspace_credential'})
-                or (value['version']==2 and value['profile']==CLAUDE_PROFILE)):
+                or value['version'] not in (1,2,3) or value.get('profile') not in PROFILES):
             raise ValueError()
-        if value['version']==2:validate_workspace_credential(value['workspace_credential'])
+        version=value['version']
+        expected=keys if version==1 else keys|{'workspace_credential'} if version==2 else keys|{'inference_limits'}|({'workspace_credential'} if 'workspace_credential' in value else set())
+        if (set(value)!=expected or (version==2 and value['profile']==CLAUDE_PROFILE)
+                or (version==3 and value['profile']!=PI_MANIFEST_PROFILE)):
+            raise ValueError()
+        if version==3:validate_inference_limits(value['inference_limits'])
+        if 'workspace_credential' in value:validate_workspace_credential(value['workspace_credential'])
         prompt=value['prompt']
         if (type(prompt) is not str or not prompt.strip() or '\x00' in prompt
                 or not 0<len(prompt.encode('utf-8'))<=MAX_PROMPT):

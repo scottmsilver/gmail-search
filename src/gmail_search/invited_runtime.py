@@ -31,12 +31,13 @@ from .gateway.data_admission import DataAdmission
 from .gateway.database import QueryGateway, QueryLimits, ReaderCredential, ReaderRegistry
 from .gateway.events import Events
 from .gateway.facts_service import FactsOwnerContext, RunFactsService
-from .gateway.full_agent_remote import FULL_LIMITS, GUEST_PROFILES, SSHFullAgentBackend, SSHTransport, validate_bootstrap
+from .gateway.full_agent_remote import FULL_LIMITS, SSHFullAgentBackend, SSHTransport, guest_profile_for, validate_bootstrap
 from .gateway.http import create_gateway_app
 from .gateway.maintenance import GateReader, ReleaseIdentity
 from .gateway.manifest import ManifestRunService, manifest_binders, parse_manifest_routes
 from .gateway.manifest_http import ManifestHTTPTransport
 from .manifest import manifest_config_from_env
+from .manifest_catalog import load_catalog_from_env
 from .gateway.google_read_credentials import GoogleReadCredentials, GoogleReadUnavailable
 from .gateway.google_egress import GoogleHTTPSProxy
 from .gateway.metadata_service import RunMetadataService
@@ -81,6 +82,7 @@ class Runtime:
     runs: object = None
     conversations: object = None
     runtimes: frozenset[str] | None = None
+    model_choices: dict | None = None
 
 
 @contextmanager
@@ -339,6 +341,7 @@ def _workspace_credential(capabilities,token,lease,issuer,owners):
 def envelope_factory(capabilities,provider,rates,*,gemini=None,openrouter=None,router=None,
         google_credentials=None,google_owners=None):
     binders=_profile_binders(provider,gemini,rates,openrouter,router)
+    catalog={model.runtime:model for model in getattr(provider,'catalog',())}
     def envelope(lease,prompt,runtime='pi'):
         # Refuse before launch, not on the guest's first inference call.
         if runtime not in binders:
@@ -353,20 +356,32 @@ def envelope_factory(capabilities,provider,rates,*,gemini=None,openrouter=None,r
                 ('attachment',{'meta','text','raw'}),
                 ('artifact',{'artifact.commit','artifact.read'}),
                 ('inference',{'generate'}),('events',{'append'}))}
-        value={'version':1,'profile':GUEST_PROFILES[runtime],'prompt':prompt,
+        value={'version':1,'profile':guest_profile_for(runtime),'prompt':prompt,
             'tool_config':{'version':3,'tool_profile':'mail-raw-mcp-v3',
                 'capabilities':{key:tokens[key] for key in ('sql','retrieval','artifact','attachment')}},
             'inference_capability':tokens['inference'],'events_capability':tokens['events']}
+        if runtime in catalog:
+            model=catalog[runtime]
+            value.update(version=3,inference_limits={
+                'context_window':model.client_context_window,
+                'max_output_tokens':model.max_output_tokens,'reasoning':model.reasoning,
+                'adaptive_thinking':model.adaptive_thinking,
+                'input_modalities':list(model.input_modalities)})
         if runtime!='claude' and google_credentials is not None:
             credential=_workspace_credential(capabilities,tokens['retrieval'],lease,
                 google_credentials,google_owners or {})
             if credential is not None:
-                value.update(version=2,workspace_credential=credential)
+                value.update(version=3 if runtime in catalog else 2,workspace_credential=credential)
         raw=json.dumps(value,ensure_ascii=False,allow_nan=False,separators=(',',':')).encode()
         packet=len(raw).to_bytes(4,'big')+raw
         validate_bootstrap(packet,prompt,runtime)
         return packet
     envelope.runtimes=frozenset(binders)
+    envelope.model_choices=None
+    if catalog:
+        envelope.model_choices={'pi':(('auto','pi_manifest'),)+tuple(
+            (model.id,model.runtime) for model in catalog.values() if model.runtime in binders)}
+        if 'claude' in binders:envelope.model_choices['claude_code']=(('sonnet','claude'),)
     return envelope
 
 
@@ -426,6 +441,14 @@ def _manifest_runtime_config(provider):
     return config
 
 
+def _runtime_catalog(manifest):
+    """Approve the immutable catalog before any resource or run can open."""
+    catalog=load_catalog_from_env()
+    if catalog and (manifest is None or any(model.id not in manifest.allowed_models for model in catalog)):
+        raise ValueError('Manifest catalog identities must be approved.')
+    return catalog
+
+
 def _legacy_generation_services(caps,settings,stack,escalation):
     transports=anthropic_transports(settings)
     for transport in {id(t):t for t in transports.values()}.values():
@@ -443,13 +466,13 @@ def _legacy_generation_services(caps,settings,stack,escalation):
     return provider,gemini,openrouter,escalation
 
 
-def _generation_services(caps,settings,stack,manifest):
+def _generation_services(caps,settings,stack,manifest,*,catalog=()):
     escalation=RunEscalation()
     if manifest is None:
         return _legacy_generation_services(caps,settings,stack,escalation)
     transport=ManifestHTTPTransport(manifest)
     stack.push_async_callback(_close_async,transport)
-    provider=ManifestRunService(caps,transport,routes=settings.manifest_routes,escalation=escalation)
+    provider=ManifestRunService(caps,transport,routes=settings.manifest_routes,escalation=escalation,catalog=catalog)
     return provider,None,None,escalation
 
 
@@ -457,6 +480,7 @@ def _generation_services(caps,settings,stack,manifest):
 async def open_runtime(config):
     """Acquire the complete runtime and release it after both listeners drain."""
     manifest=_manifest_runtime_config(config.provider)
+    catalog=_runtime_catalog(manifest)
     gate=require_release(config)  # Missing/closed state creates no replacement store.
     auth=validate_public_auth_config()
     identity_secrets={auth.secret,os.environ.get('GMS_SESSION_SECRET','')} if auth else set()
@@ -526,7 +550,7 @@ async def open_runtime(config):
         reranker=GeminiThreadReranker(registry,rerank_transport,
             profile=GeminiRerankerProfile(config.provider.rerank_input_units_per_token,
                 config.provider.rerank_output_units_per_token,'full-model-ceilings-v1'),admission=provider_admission)
-        provider,gemini,openrouter,escalation=_generation_services(caps,config.provider,stack,manifest)
+        provider,gemini,openrouter,escalation=_generation_services(caps,config.provider,stack,manifest,catalog=catalog)
         attachment_reader=OwnerAttachmentReader(gateway)
         locator=QueryAttachmentLocator(gateway,config.attachment_root)
         source=OwnerAttachmentSource(config.attachment_root,locate=locator.locate_raw)
@@ -563,7 +587,7 @@ async def open_runtime(config):
             max_owner_workers=MAX_CONCURRENT_RUNS)
         runs,conversations=compose_browser_runs(workers,events,connect=None,is_active=is_active,
             prepare_input=backend.prepare_input,budget_for=lambda owner:owners[owner].budget_id,
-            transaction_factory=writers.connection)
+            transaction_factory=writers.connection,runtimes=envelope_for.runtimes)
         # Also owns cleanup if app creation or either listener startup fails.
         stack.push_async_callback(runs.close)
         def provision_account(account,claims):
@@ -579,6 +603,7 @@ async def open_runtime(config):
         browser_app=create_invited_app(identities=identities,consent=consent,broker=broker,
             provision_account=provision_account,runs=runs,conversations=conversations,
             artifacts=artifacts,mail=BrowserMail(gateway,attachment_reader=attachment_reader,
-                attachment_source=source),startup_prepared=True,runtimes=envelope_for.runtimes)
+                attachment_source=source),startup_prepared=True,runtimes=envelope_for.runtimes,
+            model_choices=envelope_for.model_choices)
         gate.require_ready()
-        yield Runtime(browser_app,gateway_app,runs,conversations,envelope_for.runtimes)
+        yield Runtime(browser_app,gateway_app,runs,conversations,envelope_for.runtimes,envelope_for.model_choices)

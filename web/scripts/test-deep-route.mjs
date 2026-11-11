@@ -13,6 +13,38 @@ const messages = [{id:'u1',role:'user',parts:[{type:'text',text:'Investigate'}]}
 const request = body => new Request('http://localhost/api/chat',{method:'POST',headers:{'Content-Type':'application/json',cookie:'session=owner'},body:JSON.stringify(body)});
 const identity = (id='owner') => Response.json({multi_tenant:true,user:{id,email:`${id}@example.test`}});
 const originalFetch = globalThis.fetch;
+test('served catalog model is forwarded exactly and unknown explicit choices fail before launch',async()=>{
+  const calls=[];
+  const catalog={pi:['auto','openai/gpt-6.1-sol','gemini/gemini-4-carbon']};
+  globalThis.fetch=async(url,init)=>{
+    if(String(url).endsWith('/api/auth/me')) return Response.json({multi_tenant:true,user:{id:'owner'},capabilities:{full_runtime:true,deep_models:catalog}});
+    calls.push(JSON.parse(init.body));
+    return new Response('event: session\ndata: {"session_id":"catalog"}\n\nevent: final\ndata: {"payload":{"text":"Catalog answer"}}\n\n');
+  };
+  try{
+    for(const [selected,expected] of [['openai/gpt-6.1-sol','openai/gpt-6.1-sol'],['openrouter/google/gemini-4-carbon','gemini/gemini-4-carbon']]){
+      const response=await POST(request({messages,model:selected,deep_backend:'pi'}));
+      assert.equal(response.status,200);await response.text();
+      assert.equal(calls.at(-1).model,expected);
+    }
+    const before=calls.length;
+    const response=await POST(request({messages,model:'openai/not-served',deep_backend:'pi'}));
+    assert.equal(response.status,400);assert.equal(calls.length,before);
+  }finally{globalThis.fetch=originalFetch;}
+});
+test('full owner catalog keeps battles available with only supported variants',async()=>{
+  const calls=[];
+  globalThis.fetch=async(url,init)=>{
+    if(String(url).endsWith('/api/auth/me')) return Response.json({multi_tenant:true,user:{id:'owner'},capabilities:{full_runtime:true,deep_models:{pi:['auto','gemini/gemini-3.8-flash'],claude_code:['sonnet']}}});
+    calls.push(JSON.parse(init.body));
+    return new Response('event: session\ndata: {"session_id":"battle"}\n\nevent: final\ndata: {"payload":{"text":"Battle answer"}}\n\n');
+  };
+  try{
+    const response=await POST(request({messages,battle:true}));
+    assert.equal(response.status,200);await response.text();
+    assert.deepEqual(new Set(calls.map(c=>c.model)),new Set(['sonnet','gemini/gemini-3.8-flash']));
+  }finally{globalThis.fetch=originalFetch;}
+});
 test('stopping browser chat aborts the Python analysis stream', async () => {
   const browser = new AbortController();
   const req = new Request('http://localhost/api/chat', {method:'POST',

@@ -57,6 +57,25 @@ from gmail_search.auth import public as public_auth
 
 logger = logging.getLogger(__name__)
 
+
+def _catalog_deep_models(full_runtime):
+    """Describe approved model choices without changing caller permissions."""
+    if not full_runtime:
+        return None
+    from gmail_search.manifest import manifest_config_from_env
+    config=manifest_config_from_env()
+    if config is None:
+        return None
+    from gmail_search.manifest_catalog import load_catalog_from_env
+    try:
+        catalog=load_catalog_from_env()
+        if not catalog:
+            return None
+        ids=[model.id for model in catalog if model.id in config.allowed_models]
+    except Exception:
+        raise HTTPException(503,'Model choices are unavailable') from None
+    return {'pi':['auto',*ids], 'claude_code':['sonnet','opus','haiku']}
+
 HANDOFF_QUERY_PARAM = "silver_oauth"
 STATE_COOKIE = "gms_oauth_state"
 STATE_QUERY_PARAM = "state"
@@ -340,6 +359,8 @@ def register_auth_routes(app: FastAPI, db_path: Path) -> None:
 
         if user is None:
             return {"multi_tenant": False, "user": None}
+        full_runtime=not public_auth.public_enabled() or public_auth.has_full_runtime(user.email)
+        catalog_models=_catalog_deep_models(full_runtime)
         return {
             "multi_tenant": True,
             "public_mode": public_auth.public_enabled(),
@@ -354,7 +375,8 @@ def register_auth_routes(app: FastAPI, db_path: Path) -> None:
             # frontend used to infer this from a build-time origin flag, which
             # meant one build per deployment and no way to vary it per user.
             "capabilities": {
-                "full_runtime": not public_auth.public_enabled() or public_auth.has_full_runtime(user.email),
+                "full_runtime": full_runtime,
+                **({'deep_models':catalog_models} if catalog_models is not None else {}),
             },
         }
 

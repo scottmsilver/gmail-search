@@ -45,7 +45,7 @@ class _PrivateRoute(APIRoute):
 
 
 def create_invited_auth_router(identities: IdentityStore, consent: GmailConsent, broker: BoundGmailBroker, *, provision_account,
-                               runtimes=None):
+                               runtimes=None, model_choices=None):
     """Provision callback(account, verified_claims) must return exactly True.
 
     It must create/verify the exact server-owned users.id and fixed database
@@ -131,7 +131,8 @@ def create_invited_auth_router(identities: IdentityStore, consent: GmailConsent,
         query(request, [])
         _, account = session(request)
         return JSONResponse({'multi_tenant': True, 'user': {'id': account.owner_id, 'email': account.email},
-                             'capabilities': {'full_runtime': False, 'deep_models': deep_models(runtimes)}})
+                             'capabilities': {'full_runtime': False,
+                                 'deep_models': deep_models(runtimes,model_choices=model_choices)}})
 
     @router.post('/api/auth/logout')
     async def logout(request: Request):

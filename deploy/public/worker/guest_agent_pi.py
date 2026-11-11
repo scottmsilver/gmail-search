@@ -17,7 +17,7 @@ import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
 from guest_agent_bootstrap import (PI_GEMINI_PROFILE, PI_OPUS_PROFILE, PI_SONNET_5_5_PROFILE,
-    PI_SONNET_4_6_PROFILE, PI_MANIFEST_PROFILE, PROFILE, receive, validate_config)
+    PI_SONNET_4_6_PROFILE, PI_MANIFEST_PROFILE, PROFILE, receive, validate_config,validate_inference_limits)
 from guest_mail_tools import GuestMailTools, _drain, _object, _invalid_constant
 from guest_tool_config import RAW_TOOLS, write_capability_file
 
@@ -129,8 +129,34 @@ WORKSPACE_GUIDANCE=(
 )
 
 
-def pi_argv(profile=PROFILE,*,workflow=False,workspace=False):
-    entry=PI_MODELS[profile]
+def inference_entry(profile,inference_limits=None):
+    """Copy fixed model metadata; a catalog selection never changes its route."""
+    entry=dict(PI_MODELS[profile])
+    if 'compat' in entry:entry['compat']=dict(entry['compat'])
+    if inference_limits is not None:
+        if profile!=PI_MANIFEST_PROFILE:raise RunnerError()
+        validate_inference_limits(inference_limits)
+        entry.update(contextWindow=inference_limits['context_window'],maxTokens=inference_limits['max_output_tokens'],
+            reasoning=inference_limits['reasoning'],thinking='medium' if inference_limits['reasoning'] else 'off',
+            input=list(inference_limits['input_modalities']))
+        entry['compat']['forceAdaptiveThinking']=inference_limits['adaptive_thinking']
+    return entry
+
+
+def mail_guidance(entry):
+    if 'image' in entry.get('input',['text','image']):return MAIL_GUIDANCE
+    start=MAIL_GUIDANCE.index('For attachments, start')
+    end=MAIL_GUIDANCE.index('For lists, histories')
+    return (MAIL_GUIDANCE[:start]+
+        'For attachments, start with mail_get_attachment_batch mode="text". This selected model accepts text only. '
+        'Use stored transcription for exact image text and image_description as context to verify. '
+        'If transcription is missing, report missing OCR precisely; native read cannot provide image input '
+        'to this selected model. Keep attachment IDs and cite attachment evidence as [att:ATTACHMENT_ID]. '+
+        MAIL_GUIDANCE[end:])
+
+
+def pi_argv(profile=PROFILE,*,workflow=False,workspace=False,inference_limits=None):
+    entry=inference_entry(profile,inference_limits)
     tools=('read','bash','edit','write','grep','find','ls')+(('subagent',) if workflow else ())+tuple('mail_'+name for name in RAW_TOOLS)
     workflow=('--extension',str(ROOT/'guest-agent-workflow.ts')) if workflow else ()
     return [str(ROOT/'bin/node'),str(ROOT/'lib/pi-coding-agent/dist/bundle/cli.js'),
@@ -138,7 +164,7 @@ def pi_argv(profile=PROFILE,*,workflow=False,workspace=False):
         '--tools',','.join(tools),'--no-session','--no-extensions',
         '--extension',str(ROOT/'guest-agent-mail-mcp.ts'),*workflow,
         '--no-skills','--no-context-files','--no-mcp','--offline',
-        '--no-themes','--no-prompt-templates','--append-system-prompt',MAIL_GUIDANCE+(' '+WORKSPACE_GUIDANCE if workspace else '')]
+        '--no-themes','--no-prompt-templates','--append-system-prompt',mail_guidance(entry)+(' '+WORKSPACE_GUIDANCE if workspace else '')]
 
 
 def normalize(record,secrets=()):
@@ -497,7 +523,7 @@ def make_run_dirs(config):
     home.mkdir(mode=0o700);cwd.mkdir(mode=0o700)
     write_capability_file(RUN,config['tool_config'])
     for path in (RUN,home,cwd,RUN/'capabilities.json'):os.chown(path,1000,1000)
-    if config['version']==2:
+    if 'workspace_credential' in config:
         _write_private_json(RUN/'workspace.json',config['workspace_credential'])
     return home,cwd
 
@@ -536,11 +562,11 @@ def write_subagent_settings(pi):
     _write_private_json(config_dir/'config.json',{**SUBAGENT_LIMITS,'timeoutMs':RUN_SECONDS*1000})
 
 
-def write_pi_dir(pi,profile):
+def write_pi_dir(pi,profile,*,inference_limits=None):
     """Pi's agent dir: the gateway model for this profile and subagent settings."""
-    entry=PI_MODELS[profile]
+    entry=inference_entry(profile,inference_limits)
     pi.mkdir(mode=0o700)
-    model={'id':entry['model'],'reasoning':entry['reasoning'],'input':['text','image'],
+    model={'id':entry['model'],'reasoning':entry['reasoning'],'input':entry.get('input',['text','image']),
         'contextWindow':entry['contextWindow'],'maxTokens':entry['maxTokens']}
     if 'compat' in entry:model['compat']=entry['compat']
     _write_private_json(pi/'models.json',{'providers':{'gateway':{'baseUrl':entry['baseUrl'],'api':entry['api'],
@@ -569,23 +595,23 @@ def seed_jiti_cache():
 def prepare(config):
     config=validate_config(config)
     if config['profile'] not in PI_MODELS:raise RunnerError()
-    entry=PI_MODELS[config['profile']]
-    if config['version']==2:
+    entry=inference_entry(config['profile'],config.get('inference_limits'))
+    if 'workspace_credential' in config:
         try:info=os.stat(ROOT/'gws',follow_symlinks=False)
         except OSError:raise RunnerError() from None
         if not stat.S_ISREG(info.st_mode) or not info.st_mode&0o111:raise RunnerError()
     home,cwd=make_run_dirs(config)
-    if config['version']==2:
+    if 'workspace_credential' in config:
         binary=RUN/'bin';binary.mkdir(mode=0o700);os.chown(binary,1000,1000)
         (binary/'gws').symlink_to(ROOT/'gws')
         os.lchown(binary/'gws',1000,1000)
     pi=home/'pi'
-    write_pi_dir(pi,config['profile'])
+    write_pi_dir(pi,config['profile'],inference_limits=config.get('inference_limits'))
     env={'HOME':str(home),'PATH':'/tmp/runtime/bin:/usr/bin:/bin','LANG':'C.UTF-8','TERM':'dumb',
          entry['key']:config['inference_capability'],
          'DISABLE_PROMPT_CACHING':'1','PI_CODING_AGENT_DIR':str(pi),
          'MCP_DIRECT_TOOLS':','.join('mail/'+name for name in RAW_TOOLS)}
-    if config['version']==2:
+    if 'workspace_credential' in config:
         for path in (home/'gws',home/'cloud'):
             path.mkdir(mode=0o700);os.chown(path,1000,1000)
         env.update(PATH=str(RUN/'bin')+':'+env['PATH'],
@@ -655,7 +681,7 @@ async def run(config):
     else:raise FileExistsError('Guest run workspace already exists.')
     sink=EventSink(config['events_capability'])
     secrets=tuple(config['tool_config']['capabilities'].values())+(config['inference_capability'],config['events_capability'])
-    if config['version']==2:secrets+=(config['workspace_credential']['access_token'],)
+    if 'workspace_credential' in config:secrets+=(config['workspace_credential']['access_token'],)
     bridge=None
     try:
         cwd,env=prepare(config)
@@ -669,7 +695,8 @@ async def run(config):
             await sink({'type':'status','state':'extension_cache_unavailable','detail':cache_failure})
         stderr_path=Path(cwd)/'.pi-stderr'
         with open(stderr_path,'wb') as stderr:
-            proc=await start_process(*pi_argv(config['profile'],workflow=wants_workflow(config['prompt']),workspace=config['version']==2),
+            proc=await start_process(*pi_argv(config['profile'],workflow=wants_workflow(config['prompt']),
+                workspace='workspace_credential' in config,inference_limits=config.get('inference_limits')),
                 cwd=cwd,env=env,stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,stderr=stderr,
                 preexec_fn=unprivileged,start_new_session=True,limit=MAX_RPC_RECORD)
         async def report():

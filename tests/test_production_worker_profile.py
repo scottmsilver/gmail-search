@@ -57,7 +57,7 @@ def test_profile_keeps_full_image_and_qualified_isolation():
     import firecracker_backend as backend
     assert p.ProductionFullAgentBackend.profile == 'agent_full'
     assert p.ProductionFullAgentBackend.supervisor_module == Path('/opt/gmail-worker/production_worker_profile.py')
-    assert backend.AGENT_FULL_PIN == 'a45c4075779ab49b3291a61944f012b2e24d61bdce01caba5880f38ca6f37c1b'
+    assert backend.AGENT_FULL_PIN == '95fd32851259600f0c92f993e7a2f063c5722f31cd304727346a20cfb7a63ab5'
     config = backend.fixed_config(dict(memory_mib=1024,vcpus=1),profile='agent_full')
     assert 'network-interfaces' not in config
     assert all(d['is_read_only'] for d in config['drives'])

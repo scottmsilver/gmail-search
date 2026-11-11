@@ -3,6 +3,7 @@ from dataclasses import dataclass,replace
 import re
 
 from gmail_search.pi_version import PI_CLIENT_PROFILE
+from gmail_search.manifest_catalog import CatalogModel
 from .escalation import step_of
 from .provider import AnthropicRunService,ProviderProfile
 from .registry import AccessDenied
@@ -40,6 +41,7 @@ class ManifestProfile(ProviderProfile):
     tier: str|None=None
     allowed_models: tuple[str,...]=()
     escalation_step: int|None=None
+    route_model: str|None=None
 
     def __post_init__(self):
         super().__post_init__()
@@ -55,18 +57,37 @@ class ManifestProfile(ProviderProfile):
         try:models=parse_manifest_routes({'default':self.allowed_models})['default']
         except ValueError:raise AccessDenied() from None
         object.__setattr__(self,'allowed_models',models)
+        if self.route_model is not None and (
+                type(self.route_model) is not str or not _MODEL.fullmatch(self.route_model)
+                or models!=(self.route_model,) or self.model!='auto'
+                or self.client_profile!=PI_CLIENT_PROFILE or self.tier is not None
+                or self.escalation_step is not None):
+            raise AccessDenied()
 
 
 class ManifestRunService(AnthropicRunService):
     profile_type=ManifestProfile
 
-    def __init__(self,*args,routes,escalation=None,**kwargs):
+    def __init__(self,*args,routes,escalation=None,catalog=(),**kwargs):
+        if (type(catalog) is not tuple or len(catalog)>512
+                or any(type(model) is not CatalogModel for model in catalog)
+                or len({model.id for model in catalog})!=len(catalog)
+                or len({model.runtime for model in catalog})!=len(catalog)):
+            raise ValueError('Invalid Manifest model catalog.')
         super().__init__(*args,**kwargs)
         self.manifest_routes=parse_manifest_routes(routes)
         self.escalation=escalation
+        self.catalog=catalog
 
     def bind_profile(self,run_id,profile):
         if type(profile) is not ManifestProfile:raise AccessDenied()
+        if profile.route_model is not None:
+            selected=next((model for model in self.catalog if model.id==profile.route_model),None)
+            if (selected is None or profile.input_token_limit<2*selected.context_window
+                    or profile.output_token_limit>selected.max_output_tokens
+                    or profile.input_units_per_token<selected.input_units_per_token
+                    or profile.output_units_per_token<selected.output_units_per_token):
+                raise AccessDenied()
         super().bind_profile(run_id,replace(profile,session_key=run_id))
 
     def _effective_profile(self,lease,profile):
@@ -77,7 +98,8 @@ class ManifestRunService(AnthropicRunService):
 
     def _transport_for(self,profile):
         return self.transport.for_profile(session_key=profile.session_key,tier=profile.tier,
-            allowed_models=profile.allowed_models,input_limit=profile.input_token_limit//2)
+            allowed_models=profile.allowed_models,input_limit=profile.input_token_limit//2,
+            route_model=profile.route_model)
 
 
 def manifest_binders(service,rates,router):
@@ -101,6 +123,13 @@ def manifest_binders(service,rates,router):
             output_units_per_token=rates.output_units_per_token,client_profile='claude-2.1.272',
             timeout_seconds=180,tier='claude-code',allowed_models=routes['claude-code'])
         binders['claude']=_binder(service,profile,None)
+    for selected in getattr(service,'catalog',()):
+        profile=ManifestProfile(model='auto',input_token_limit=2*selected.context_window,
+            output_token_limit=selected.max_output_tokens,
+            input_units_per_token=selected.input_units_per_token,
+            output_units_per_token=selected.output_units_per_token,client_profile=PI_CLIENT_PROFILE,
+            timeout_seconds=180,allowed_models=(selected.id,),route_model=selected.id)
+        binders[selected.runtime]=_binder(service,profile,None)
     return binders
 
 

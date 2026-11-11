@@ -11,9 +11,8 @@
  */
 import {
   PI_AVAILABLE_MODELS,
-  piModelForRequest,
+  piModelForStorage,
   availableModelsFor,
-  CLAUDE_AVAILABLE_MODELS,
   type DeepBackend,
 } from "./config";
 
@@ -23,7 +22,7 @@ export const THEMES = ["light", "dark", "sepia", "slate"] as const;
 export type Theme = (typeof THEMES)[number];
 
 export type ChatSettings = {
-  model: (typeof CLAUDE_AVAILABLE_MODELS)[number] | (typeof PI_AVAILABLE_MODELS)[number];
+  model: string;
   battleMode: boolean;
   deepBackend: DeepBackend;
   theme: Theme;
@@ -62,10 +61,9 @@ const loadFromStorage = () => {
         ? parsed.deepBackend
         : current.deepBackend;
     const validModels = availableModelsFor(deepBackend);
-    const selectedModel = deepBackend === "pi" ? piModelForRequest(parsed.model) : parsed.model;
-    const model = (validModels as readonly string[]).includes(selectedModel ?? "")
-      ? (selectedModel as ChatSettings["model"])
-      : (validModels[0] as ChatSettings["model"]);
+    const model = deepBackend === "pi" ? piModelForStorage(parsed.model)
+      : (validModels as readonly string[]).includes(parsed.model ?? "")
+        ? parsed.model! : validModels[0];
     const battleMode = typeof parsed.battleMode === "boolean" ? parsed.battleMode : current.battleMode;
     const theme = (THEMES as readonly string[]).includes(parsed.theme ?? "")
       ? (parsed.theme as Theme)

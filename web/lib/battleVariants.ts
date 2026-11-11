@@ -1,4 +1,5 @@
-import { PI_AVAILABLE_MODELS, type DeepBackend, type ThinkingLevel } from "./config";
+import { PI_AVAILABLE_MODELS, catalogModelForRequest, type DeepBackend, type ThinkingLevel } from "./config";
+import type {DeepModels} from "./deepModels";
 
 export type BattleVariant = {
   // Optional for saved battles from before deep-only mode.
@@ -17,8 +18,16 @@ export const variantLabel = (v: BattleVariant): string => {
   return v.backend ? `${v.backend} · ${model}` : `${model}${v.thinkingLevel ? ` · ${v.thinkingLevel}` : ""}`;
 };
 
-export const pickTwoRandomVariants = (): [BattleVariant, BattleVariant] => {
-  const index = Math.floor(Math.random() * BATTLE_VARIANTS.length);
-  const offset = 1 + Math.floor(Math.random() * (BATTLE_VARIANTS.length - 1));
-  return [BATTLE_VARIANTS[index], BATTLE_VARIANTS[(index + offset) % BATTLE_VARIANTS.length]];
+export const pickTwoRandomVariants = (served?:DeepModels): [BattleVariant, BattleVariant] => {
+  const pool=served ? BATTLE_VARIANTS.flatMap(variant=>{
+    const models=served[variant.backend as DeepBackend] ?? [];
+    const canonical=catalogModelForRequest(variant.model);
+    const model=models.includes(variant.model) ? variant.model
+      : canonical ? models.find(candidate=>catalogModelForRequest(candidate) === canonical) : undefined;
+    return model ? [{...variant,model}] : [];
+  }) : BATTLE_VARIANTS;
+  if(pool.length<2) throw new Error("Two served battle models are required");
+  const index = Math.floor(Math.random() * pool.length);
+  const offset = 1 + Math.floor(Math.random() * (pool.length - 1));
+  return [pool[index], pool[(index + offset) % pool.length]];
 };

@@ -11,6 +11,14 @@ test('battle draws distinct deep backends/models, including Muse', () => {
     assert.notDeepEqual(a, b);
   }
 });
+test('catalog-aware battle filters the existing pool without substituting models',()=>{
+  const served={pi:['auto','gemini/gemini-3.8-flash'],claude_code:['sonnet']};
+  for(let i=0;i<10;i++){
+    const pair=pickTwoRandomVariants(served);
+    assert.deepEqual(new Set(pair.map(v=>v.model)),new Set(['gemini/gemini-3.8-flash','sonnet']));
+  }
+  assert.throws(()=>pickTwoRandomVariants({pi:['auto']}),/Two served/);
+});
 const { runDeepBattleSide, battleQuestion } = await load('../lib/deepBattle.ts');
 const event = (kind, payload) => `event: ${kind}\ndata: ${JSON.stringify({payload})}\n\n`;
 test('deep side forwards auth and model, isolates session, parses fragmented SSE and costs', async () => {

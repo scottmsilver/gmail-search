@@ -99,7 +99,7 @@ def test_native_binary_is_required_before_native_credentials_are_written(runner)
 
 @pytest.mark.asyncio
 async def test_native_partial_prepare_failure_removes_all_private_files(runner,monkeypatch):
-    def fail(*args):raise RuntimeError('settings unavailable')
+    def fail(*args,**kwargs):raise RuntimeError('settings unavailable')
     monkeypatch.setattr(runner,'write_pi_dir',fail)
     with pytest.raises(RuntimeError):await runner.run(native())
     assert not (runner.RUN/'workspace.json').exists()

@@ -38,6 +38,29 @@ export const piModelForRequest = (model: unknown): string => {
   return (PI_AVAILABLE_MODELS as readonly string[]).includes(selected) ? selected : PI_AVAILABLE_MODELS[0];
 };
 
+// Catalog choices are validated against the authenticated server's list. Keep
+// their identity here instead of clamping them to the legacy fallback list.
+export const catalogModelForRequest = (model: unknown): string | undefined => {
+  if (typeof model !== "string") return undefined;
+  if (model === "auto") return model;
+  let selected = model.replace(/^openrouter\/(anthropic|google)\//, "$1/");
+  selected = selected.replace(/^google\//, "gemini/");
+  selected = selected.replace(/^anthropic\/claude-sonnet-5\.5$/, "anthropic/claude-sonnet-5-5")
+    .replace(/^anthropic\/claude-sonnet-4\.6$/, "anthropic/claude-sonnet-4-6");
+  return selected.length <= 256 && !selected.includes("..")
+    && /^[a-z][a-z0-9_-]*\/[A-Za-z0-9][A-Za-z0-9_./:-]*$/.test(selected)
+    ? selected : undefined;
+};
+
+export const piModelForStorage = (model: unknown): string => {
+  const canonical = catalogModelForRequest(model);
+  if (!canonical) return PI_AVAILABLE_MODELS[0];
+  const legacy = piModelForRequest(model);
+  // Preserve old spellings when they name an actual legacy choice. The server
+  // capability normalizes those aliases when a catalog is active.
+  return catalogModelForRequest(legacy) === canonical ? legacy : canonical;
+};
+
 export type DeepBackend = "claude_code" | "pi";
 
 export const availableModelsFor = (backend: DeepBackend): readonly string[] =>

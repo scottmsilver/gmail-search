@@ -203,7 +203,7 @@ class ManifestHTTPTransport:
             await self._client.aclose()
 
     def for_profile(self, *, session_key: str, tier: str | None,
-                    allowed_models: tuple[str, ...], input_limit: int):
+                    allowed_models: tuple[str, ...], input_limit: int, route_model: str | None = None):
         if (type(session_key) is not str or not re.fullmatch(r'[a-f0-9]{32}', session_key)
                 or (tier is not None and (type(tier) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', tier)))
                 or type(allowed_models) is not tuple or not allowed_models
@@ -211,13 +211,20 @@ class ManifestHTTPTransport:
                 or type(input_limit) is not int or not 1 <= input_limit <= 10**9):
             raise ValueError('Invalid Manifest routing context.')
         identities = tuple(_identity(*model.split('/', 1)) for model in allowed_models)
-        return _BoundManifestTransport(self, session_key, tier, identities, input_limit)
+        if route_model is not None:
+            if (type(route_model) is not str or not _IDENTITY.fullmatch(route_model)
+                    or tier is not None or len(identities)!=1
+                    or _identity(*route_model.split('/',1))!=identities[0]):
+                raise ValueError('Invalid Manifest routing context.')
+            route_model=identities[0]
+        return _BoundManifestTransport(self, session_key, tier, identities, input_limit, route_model)
 
 
 class _BoundManifestTransport:
-    def __init__(self, transport, session_key, tier, allowed_models, input_limit):
+    def __init__(self, transport, session_key, tier, allowed_models, input_limit, route_model=None):
         self.transport, self.session_key, self.tier = transport, session_key, tier
         self.allowed_models, self.input_limit = allowed_models, input_limit
+        self.route_model=route_model
 
     @asynccontextmanager
     async def stream(self, *, url, body, follow_redirects):
@@ -226,7 +233,7 @@ class _BoundManifestTransport:
                 or not 1 <= body['max_tokens'] <= 10**9):
             raise ValueError('Unsupported provider transport request.')
         try:
-            encoded = json.dumps({**body, 'model': 'auto'}, ensure_ascii=False,
+            encoded = json.dumps({**body, 'model': self.route_model or 'auto'}, ensure_ascii=False,
                 allow_nan=False, separators=(',', ':')).encode()
         except (ValueError, TypeError, UnicodeError, RecursionError):
             raise ValueError('Unsupported provider transport request.') from None

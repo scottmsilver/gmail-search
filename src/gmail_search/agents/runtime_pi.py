@@ -274,10 +274,27 @@ def pi_model() -> str:
     return os.environ.get("GMAIL_PI_MODEL") or _DEFAULT_MODEL
 
 
+def _catalog_model(model: str, config=None):
+    """Use approved host metadata for an explicit catalog model only."""
+    from gmail_search.manifest import canonical_manifest_model
+    selected=canonical_manifest_model(model.removeprefix('manifest/'))
+    if selected=='auto':
+        return None
+    config=config if config is not None else manifest_config_from_env()
+    if config is None:
+        return None
+    from gmail_search.manifest_catalog import load_catalog_from_env
+    entry=next((entry for entry in load_catalog_from_env() if entry.id==selected),None)
+    if entry is not None and entry.id not in config.allowed_models:
+        raise ValueError('Manifest catalog model is not approved.')
+    return entry
+
+
 def context_window_for(model: str) -> int:
-    """Token budget for `model`. `GMAIL_PI_CONTEXT_WINDOW` overrides
-    everything when set to a valid int; otherwise looked up by
-    model-name prefix, falling back to `_DEFAULT_CONTEXT_WINDOW`."""
+    """Use the approved catalog context, otherwise the legacy override/prefix."""
+    entry=_catalog_model(model)
+    if entry is not None:
+        return entry.client_context_window
     raw = os.environ.get("GMAIL_PI_CONTEXT_WINDOW")
     if raw:
         try:
@@ -795,16 +812,25 @@ def _build_argv(
 ) -> list[str]:
     instruction_model = model
     runtime_env = dict(workflow_files.env) if workflow_files else {}
+    thinking=pi_thinking(routed_thinking)
     manifest = manifest_config_from_env()
     if manifest is not None:
         from gmail_search.agents.pi_manifest import prepare_manifest
 
+        entry=_catalog_model(model,manifest)
         model, manifest_env = prepare_manifest(
             manifest, _workspaces_root(), workspace, session_id, model,
             workflow_files=workflow_files,
         )
         runtime_env.update(manifest_env)
         runtime_env['GMS_MANIFEST_CONTEXT_WINDOW'] = str(context_window_for(instruction_model))
+        if entry is not None:
+            runtime_env['GMS_MANIFEST_INFERENCE_LIMITS']=json.dumps({
+                'context_window':entry.client_context_window,'max_output_tokens':entry.max_output_tokens,
+                'reasoning':entry.reasoning,'input_modalities':list(entry.input_modalities),
+                'adaptive_thinking':entry.adaptive_thinking},separators=(',',':'))
+            if not entry.reasoning:
+                thinking='off'
         runtime_env['GMS_MANIFEST_SESSION_KEY'] = conversation_id or session_id
     return pp.build_pi_argv(
         container=pi_container(),
@@ -813,7 +839,7 @@ def _build_argv(
         session_path=session_path_for(conversation_id),
         extension_path=wf.EXTENSION if workflow_files else pi_extension_path(),
         model=model,
-        thinking=pi_thinking(routed_thinking),
+        thinking=thinking,
         system_prompt=render_instruction(
             instruction_model,
             workflow_profile="workflow" if workflow_files else "baseline",

@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import manifest from './manifest-provider.mjs';
 import telemetry from './telemetry.ts';
 
-function provider() {
+function provider(model='auto') {
   process.env.GMS_MANIFEST_ORIGIN = 'https://manifest.example';
-  process.env.GMS_MANIFEST_MODEL = 'auto';
+  process.env.GMS_MANIFEST_MODEL = model;
   process.env.GMS_SESSION_ID = 's1';
   let result;
   manifest({ registerProvider(value) { result = value; } });
@@ -116,6 +116,81 @@ test('native metadata preserves explicit thinking and cancellation', async () =>
   });
   const answer = await result.result();
   assert.equal(answer.stopReason, 'aborted');
+});
+
+test('explicit catalog metadata bounds the native model and reaches its compiler', async () => {
+  const limits={context_window:32768,max_output_tokens:2048,reasoning:false,
+    input_modalities:['text'],adaptive_thinking:true};
+  const previous=process.env.GMS_MANIFEST_INFERENCE_LIMITS;
+  process.env.GMS_MANIFEST_INFERENCE_LIMITS=JSON.stringify(limits);
+  try {
+    const p=provider('openai/catalog-test');
+    const model=p.getModels()[0];
+    assert.equal(model.contextWindow,32768);
+    assert.equal(model.maxTokens,2048);
+    assert.equal(model.reasoning,false);
+    assert.deepEqual(model.input,['text']);
+    assert.equal(model.compat?.forceAdaptiveThinking,true);
+    let request;
+    const result=p.streamSimple(model,{messages:[{role:'user',content:'hello',timestamp:0}]},{
+      headers:{Authorization:'Bearer mnfst_test'},reasoning:'high',
+      fetch:async (_url,init)=>{
+        request=JSON.parse(init.body);
+        return new Response('',{status:500});
+      },
+    });
+    await result.result();
+    assert.equal(request.max_tokens,2048);
+    assert.equal(request.thinking,undefined);
+  } finally {
+    if(previous===undefined) delete process.env.GMS_MANIFEST_INFERENCE_LIMITS;
+    else process.env.GMS_MANIFEST_INFERENCE_LIMITS=previous;
+  }
+});
+
+test('catalog manual thinking compatibility survives native compilation', async () => {
+  const previous=process.env.GMS_MANIFEST_INFERENCE_LIMITS;
+  process.env.GMS_MANIFEST_INFERENCE_LIMITS=JSON.stringify({context_window:65536,
+    max_output_tokens:4096,reasoning:true,input_modalities:['text','image'],adaptive_thinking:false});
+  try {
+    const p=provider('anthropic/claude-sonnet-4-5');
+    const model=p.getModels()[0];
+    assert.equal(model.reasoning,true);
+    assert.equal(model.compat.forceAdaptiveThinking,false);
+    let request;
+    const result=p.streamSimple(model,{messages:[{role:'user',content:'hello',timestamp:0}]},{
+      headers:{Authorization:'Bearer mnfst_test'},reasoning:'medium',
+      fetch:async (_url,init)=>{
+        request=JSON.parse(init.body);
+        return new Response('',{status:500});
+      },
+    });
+    await result.result();
+    assert.equal(request.thinking.type,'enabled');
+    assert.ok(request.thinking.budget_tokens>0);
+    assert.ok(request.max_tokens<=4096);
+    assert.equal(request.model,'anthropic/claude-sonnet-4-5');
+  } finally {
+    if(previous===undefined) delete process.env.GMS_MANIFEST_INFERENCE_LIMITS;
+    else process.env.GMS_MANIFEST_INFERENCE_LIMITS=previous;
+  }
+});
+
+test('catalog native metadata rejects malformed or overbroad fields', () => {
+  const limits={context_window:32768,max_output_tokens:2048,reasoning:false,
+    input_modalities:['text'],adaptive_thinking:false};
+  const previous=process.env.GMS_MANIFEST_INFERENCE_LIMITS;
+  try {
+    for(const change of [{context_window:0},{context_window:16777217},{max_output_tokens:16385},
+        {max_output_tokens:32769},{reasoning:1},{input_modalities:['image']},
+        {input_modalities:['text','text']},{adaptive_thinking:1},{route_model:'openai/evil'}]){
+      process.env.GMS_MANIFEST_INFERENCE_LIMITS=JSON.stringify({...limits,...change});
+      assert.throws(()=>provider(),/metadata/);
+    }
+  } finally {
+    if(previous===undefined) delete process.env.GMS_MANIFEST_INFERENCE_LIMITS;
+    else process.env.GMS_MANIFEST_INFERENCE_LIMITS=previous;
+  }
 });
 
 test('workflow usage records served identity without changing protocol history', () => {

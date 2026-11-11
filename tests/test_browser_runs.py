@@ -600,3 +600,23 @@ async def test_runner_followup_without_new_answer_does_not_publish_old_draft(bun
     assert state['answer']=='' and bundle.saved==[]
     await bundle.runs.close()
 
+
+
+@pytest.mark.asyncio
+async def test_catalog_browser_allowlist_is_snapshotted_and_rejects_unknown_before_admission(bundle):
+    RUNTIME='pi_manifest_model_'+'a'*24
+    old=bundle.runs
+    allowed={RUNTIME}
+    runs=BrowserRuns(old.workers,old.events,prepare_input=old.prepare_input,
+        persist_answer=old.persist_answer,budget_for=old.budget_for,poll_seconds=.01,runtimes=allowed)
+    bundle.runs=runs;allowed.add('pi')
+    try:
+        with pytest.raises(ValueError):await runs.start('alice','conversation','question','pi')
+        with pytest.raises(ValueError):await runs.start('alice','conversation','question','pi_manifest_model_'+'b'*24)
+        with bundle.registry._transaction() as db:
+            assert db.execute('SELECT count(*) FROM runs').fetchone()[0]==0
+        run=await runs.start('alice','conversation','question',RUNTIME)
+        state=await wait_state(bundle,run,'completed')
+        assert state['answer']=='Answer for question' and bundle.backend.runtimes[run]==RUNTIME
+    finally:
+        await runs.close();await old.close()

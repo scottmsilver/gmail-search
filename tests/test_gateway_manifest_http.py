@@ -489,3 +489,37 @@ async def test_cache_creation_ttl_snapshot_retains_optional_breakdown_behavior(f
     async with client_for(Wire(source)) as client:
         result, usage = await collect(bound(client))
     assert result == source and usage == ProviderUsage(expected, 3)
+
+
+@pytest.mark.asyncio
+async def test_explicit_catalog_selection_sends_exact_model_without_tier():
+    requests=[]
+    source=frames(model='gpt-selected')
+    wire=Wire(source)
+    headers={**HEADERS,'x-manifest-provider':'openai','x-manifest-model':'gpt-selected'}
+    async with client_for(wire,headers=headers,requests=requests) as client:
+        transport=ManifestHTTPTransport(ManifestConfig('https://router.invalid','mnfst_synthetic'),client=client)
+        adapter=transport.for_profile(session_key=SESSION,tier=None,
+            allowed_models=('openai/gpt-selected',),input_limit=100,route_model='openai/gpt-selected')
+        result,usage=await collect(adapter)
+    assert result==source and usage==ProviderUsage(7,3)
+    assert json.loads(requests[0].content)['model']=='openai/gpt-selected'
+    assert 'x-manifest-tier' not in requests[0].headers
+    assert requests[0].headers['x-session-key']==SESSION
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('changes',[
+    {'route_model':'openai/other'}, {'tier':'fast'},
+    {'allowed_models':('openai/gpt-selected','openai/other')},
+    {'route_model':'openai/gpt-selected\r\nx-api-key: leak'},
+])
+async def test_transport_refuses_unapproved_explicit_route_before_network(changes):
+    requests=[]
+    async with client_for(Wire(frames()),requests=requests) as client:
+        transport=ManifestHTTPTransport(ManifestConfig('https://router.invalid','mnfst_synthetic'),client=client)
+        values=dict(session_key=SESSION,tier=None,allowed_models=('openai/gpt-selected',),
+            input_limit=100,route_model='openai/gpt-selected')
+        values.update(changes)
+        with pytest.raises(ValueError):transport.for_profile(**values)
+    assert not requests

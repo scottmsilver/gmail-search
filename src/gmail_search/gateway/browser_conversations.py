@@ -334,7 +334,7 @@ class BrowserConversations:
         return True
 
 
-def compose_browser_runs(workers,events,*,connect,is_active,prepare_input,budget_for,poll_seconds=.25,transaction_factory=None):
+def compose_browser_runs(workers,events,*,connect,is_active,prepare_input,budget_for,poll_seconds=.25,transaction_factory=None,runtimes=None):
     """Wire real transcript persistence to controller authorization and events.
 
     All infrastructure inputs are explicit. This neither installs tables nor
@@ -383,5 +383,5 @@ def compose_browser_runs(workers,events,*,connect,is_active,prepare_input,budget
         prepare_input(lease,build_prompt(saved['messages'],question),runtime)
 
     runs = BrowserRuns(workers,events,prepare_input=prepare_with_history,
-        persist_answer=conversations.persist,budget_for=budget_for,poll_seconds=poll_seconds)
+        persist_answer=conversations.persist,budget_for=budget_for,poll_seconds=poll_seconds,runtimes=runtimes)
     return runs,conversations

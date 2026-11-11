@@ -44,7 +44,7 @@ class InvitedBoundary:
 
 
 def create_invited_app(*, identities, consent, broker, provision_account, runs, conversations, artifacts, mail=None,
-                       startup_prepared=False, runtimes=None):
+                       startup_prepared=False, runtimes=None, model_choices=None):
     """Assemble browser routes using a single trusted identity/registry.
 
     Only the owning launcher may set startup_prepared, after recovery and Gmail
@@ -57,7 +57,8 @@ def create_invited_app(*, identities, consent, broker, provision_account, runs, 
         raise ValueError('Explicit invited identity and shared result registry required')
     # `runtimes`: the guest runtimes this deployment can launch; the picker and
     # the run route offer only those.
-    auth = create_invited_auth_router(identities, consent, broker, provision_account=provision_account, runtimes=runtimes)
+    auth = create_invited_auth_router(identities, consent, broker, provision_account=provision_account,
+        runtimes=runtimes,model_choices=model_choices)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -75,7 +76,7 @@ def create_invited_app(*, identities, consent, broker, provision_account, runs, 
         app.include_router(create_mail_router(identities, mail))
     app.include_router(create_conversation_router(identities, conversations, origin=config.origin))
     app.include_router(create_run_router(identities, runs, origin=config.origin, claim_conversation=conversations.claim,
-                                         runtimes=runtimes))
+                                         runtimes=runtimes,model_choices=model_choices))
     app.include_router(create_result_router(identities, artifacts, runs.events))
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=[urlsplit(config.origin).hostname, '127.0.0.1', 'localhost'])
     app.add_middleware(InvitedBoundary, origin=config.origin)

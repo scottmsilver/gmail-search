@@ -6,6 +6,28 @@ import { createProvider } from '@earendil-works/pi-ai/models';
 import { anthropicMessagesApi } from '@earendil-works/pi-ai/api/anthropic-messages.lazy';
 import { AssistantMessageEventStream } from '@earendil-works/pi-ai/utils/event-stream';
 
+function inferenceMetadata() {
+  const raw=process.env.GMS_MANIFEST_INFERENCE_LIMITS;
+  if(raw===undefined) return undefined;
+  try {
+    const value=JSON.parse(raw);
+    const fields=['context_window','max_output_tokens','reasoning','input_modalities','adaptive_thinking'];
+    if(!value || typeof value!=='object' || Array.isArray(value)
+        || Object.keys(value).length!==fields.length || fields.some(field=>!Object.hasOwn(value,field))
+        || !Number.isInteger(value.context_window) || value.context_window<1 || value.context_window>16777216
+        || !Number.isInteger(value.max_output_tokens) || value.max_output_tokens<1
+        || value.max_output_tokens>Math.min(16384,value.context_window)
+        || typeof value.reasoning!=='boolean' || typeof value.adaptive_thinking!=='boolean'
+        || !Array.isArray(value.input_modalities) || value.input_modalities.length<1
+        || value.input_modalities.length>2 || !value.input_modalities.includes('text')
+        || new Set(value.input_modalities).size!==value.input_modalities.length
+        || value.input_modalities.some(input=>input!=='text' && input!=='image')) throw new Error();
+    return value;
+  } catch {
+    throw new Error('Manifest model metadata is invalid.');
+  }
+}
+
 function routedStream(native, model, context, options = {}) {
   const output = new AssistantMessageEventStream();
   let served;
@@ -55,6 +77,7 @@ export default function manifestProvider(pi) {
   if (!id || (id !== 'auto' && !/^[A-Za-z0-9_-]+\/[A-Za-z0-9_./:-]+$/.test(id))) {
     throw new Error('Manifest model is not configured correctly.');
   }
+  const limits=inferenceMetadata();
   const native = anthropicMessagesApi();
   const api = {
     stream: (model, context, options) => routedStream(native.stream, model, context, options),
@@ -62,8 +85,11 @@ export default function manifestProvider(pi) {
   };
   const model = {
     id, name: `Manifest ${id}`, provider: 'manifest', api: 'anthropic-messages', baseUrl,
-    reasoning: true, compat: {forceAdaptiveThinking:true}, input: ['text', 'image'],
-    contextWindow: Number(process.env.GMS_MANIFEST_CONTEXT_WINDOW) || 200000, maxTokens: 65536,
+    reasoning: limits?.reasoning ?? true,
+    compat: {forceAdaptiveThinking:limits?.adaptive_thinking ?? true},
+    input: limits?.input_modalities ?? ['text', 'image'],
+    contextWindow: limits?.context_window ?? (Number(process.env.GMS_MANIFEST_CONTEXT_WINDOW) || 200000),
+    maxTokens: limits?.max_output_tokens ?? 65536,
     // This is routing metadata, not the unknown concrete upstream's pricing.
     cost: {input:0, output:0, cacheRead:0, cacheWrite:0},
   };

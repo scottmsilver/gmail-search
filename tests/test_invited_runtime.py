@@ -692,3 +692,110 @@ async def test_invalid_manifest_runtime_fails_before_raw_credential_fallback(ass
     with pytest.raises((ValueError,RuntimeError)):
         async with module.open_runtime(assembled.config):pytest.fail('must fail closed')
     assert assembled.observed=={}
+
+
+def _catalog_model():
+    from gmail_search.manifest_catalog import parse_catalog
+    return parse_catalog({'models':[{'provider':'openai','model':'catalog-test',
+        'capabilities':['text','tools','stream'],'context_window':64000,
+        'input_price_per_token':0.000001,'output_price_per_token':0.000002,
+        'capability_reasoning':False,'input_modalities':['text']} ]})[0]
+
+
+@pytest.mark.parametrize('workspace',[False,True])
+def test_catalog_envelope_preserves_exact_route_and_per_model_limits(tmp_path,workspace):
+    import time
+    from gmail_search.gateway.manifest import ManifestRunService
+    from gmail_search.invited_runtime import envelope_factory
+    s=_envelope(tmp_path);model=_catalog_model()
+    provider=ManifestRunService(Capabilities(s.registry),object(),routes=_manifest_routes(),catalog=(model,))
+    def issue(email,**kwargs):
+        assert email=='alice@example.test' and kwargs['check_active']()
+        return SimpleNamespace(access_token='catalog-workspace-readonly',expires_at=time.time()+300,
+            scopes=('https://www.googleapis.com/auth/drive.readonly',))
+    envelope=envelope_factory(Capabilities(s.registry),provider,
+        SimpleNamespace(input_units_per_token=5,output_units_per_token=25),
+        google_credentials=SimpleNamespace(issue=issue) if workspace else None,
+        google_owners={'alice':'alice@example.test'})
+    assert model.runtime in envelope.runtimes
+    assert envelope.model_choices['pi']==(('auto','pi_manifest'),(model.id,model.runtime))
+    packet=envelope(s.lease,'Use my selected model',model.runtime)
+    value=json.loads(packet[4:]);validate_bootstrap(packet,'Use my selected model',model.runtime)
+    assert value['profile']=='mail-agent-pi-manifest-v1' and value['version']==3
+    assert value['inference_limits']=={'context_window':64000,'max_output_tokens':4096,
+        'reasoning':False,'adaptive_thinking':True,'input_modalities':['text']}
+    assert ('workspace_credential' in value)==workspace
+    profile=provider.profile(s.lease.run_id)
+    assert profile.model=='auto' and profile.route_model==model.id and profile.allowed_models==(model.id,)
+    assert profile.input_token_limit==128000 and profile.input_units_per_token==1
+    assert profile.output_token_limit==4096 and profile.output_units_per_token==2
+    assert model.id not in json.dumps(value), 'Guests receive limits and capabilities, not model routing authority'
+
+
+def test_catalog_runtime_requires_approved_identity_before_opening_resources(tmp_path,monkeypatch):
+    from gmail_search import invited_runtime as module
+    from gmail_search.manifest import ManifestConfig
+    monkeypatch.setattr(module,'load_catalog_from_env',lambda:(_catalog_model(),),raising=False)
+    with pytest.raises(ValueError):
+        module._runtime_catalog(ManifestConfig('https://manifest.example','mnfst_synthetic',('anthropic/allowed',)))
+    allowed=ManifestConfig('https://manifest.example','mnfst_synthetic',(_catalog_model().id,))
+    assert module._runtime_catalog(allowed)==(_catalog_model(),)
+
+
+@pytest.mark.asyncio
+async def test_catalog_assembly_advertises_only_bound_runtimes(assembled,monkeypatch):
+    from gmail_search import invited_runtime as module
+    model=_catalog_model();_configure_manifest_runtime(assembled.config,monkeypatch)
+    import os
+    monkeypatch.setenv('MANIFEST_ALLOWED_MODELS',os.environ['MANIFEST_ALLOWED_MODELS']+','+model.id)
+    monkeypatch.setattr(module,'load_catalog_from_env',lambda:(model,))
+    class Transport:
+        def __init__(self,config):pass
+        async def aclose(self):pass
+    monkeypatch.setattr(module,'ManifestHTTPTransport',Transport)
+    async with module.open_runtime(assembled.config) as runtime:
+        assert model.runtime in runtime.runtimes
+        assert runtime.runs.runtimes==runtime.runtimes
+        assert runtime.model_choices['pi']==(('auto','pi_manifest'),(model.id,model.runtime))
+
+
+@pytest.mark.asyncio
+async def test_catalog_exact_model_reserves_declared_cost_before_send_and_settles(tmp_path):
+    import httpx
+    from gmail_search.gateway.manifest import ManifestRunService
+    from gmail_search.gateway.manifest_http import ManifestHTTPTransport
+    from gmail_search.manifest import ManifestConfig
+    from gmail_search.invited_runtime import envelope_factory
+    s=_envelope(tmp_path);model=_catalog_model()
+    caps=Capabilities(s.registry)
+    token=caps.issue(s.lease.run_id,audience='inference',operations=['generate']).secret
+    def spend():
+        with s.registry._transaction() as db:
+            return tuple(db.execute('SELECT reserved,spent FROM budgets').fetchone())
+    def frame(kind,**value):
+        return ('event: '+kind+'\ndata: '+json.dumps({'type':kind,**value})+'\n\n').encode()
+    async def handle(request):
+        assert spend()==(128020,0)
+        assert json.loads(request.content)['model']==model.id
+        assert 'x-manifest-tier' not in request.headers
+        assert request.headers['x-session-key']==s.lease.run_id
+        content=b''.join([
+            frame('message_start',message={'id':'msg1','type':'message','role':'assistant',
+                'model':'catalog-test','content':[],'usage':{'input_tokens':7,'output_tokens':1}}),
+            frame('content_block_start',index=0,content_block={'type':'text','text':''}),
+            frame('content_block_delta',index=0,delta={'type':'text_delta','text':'Hello'}),
+            frame('content_block_stop',index=0),
+            frame('message_delta',delta={'stop_reason':'end_turn'},usage={'output_tokens':3}),
+            frame('message_stop')])
+        class Wire(httpx.AsyncByteStream):
+            async def __aiter__(self):yield content
+        return httpx.Response(200,stream=Wire(),headers={'content-type':'text/event-stream',
+            'x-manifest-model':'catalog-test','x-manifest-provider':'openai'})
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle),trust_env=False) as client:
+        transport=ManifestHTTPTransport(ManifestConfig('https://manifest.example','mnfst_synthetic'),client=client)
+        provider=ManifestRunService(caps,transport,routes=_manifest_routes(),catalog=(model,))
+        envelope=envelope_factory(caps,provider,SimpleNamespace(input_units_per_token=5,output_units_per_token=25))
+        envelope(s.lease,'hello',model.runtime)
+        chunks=[part async for part in provider.stream(token,'request',{'model':'auto','max_tokens':10,
+            'messages':[{'role':'user','content':'hello'}],'stream':True})]
+        assert chunks and spend()==(0,13)

@@ -16,7 +16,7 @@ import uuid
 from .event_http import _settled_call
 from .maintenance import require_ready_in
 from .registry import AccessDenied
-from .full_agent_remote import GUEST_PROFILES
+from .full_agent_remote import GUEST_PROFILES,guest_profile_for
 
 _TERMINAL=frozenset(('completed','failed','cancelled'))
 class WorkerBusy(AccessDenied):
@@ -52,13 +52,21 @@ async def _wait(task):
 
 
 class BrowserRuns:
-    def __init__(self,workers,events,*,prepare_input,persist_answer,budget_for,poll_seconds=.25):
+    def __init__(self,workers,events,*,prepare_input,persist_answer,budget_for,poll_seconds=.25,runtimes=None):
         if workers.registry is not events.registry:
             raise ValueError('Browser runs must share the worker event registry')
         if not all(callable(item) for item in (prepare_input,persist_answer,budget_for)):
             raise ValueError('Trusted runtime, persistence and budget composition required')
         if type(poll_seconds) not in (int,float) or not .01<=poll_seconds<=1:
             raise ValueError('Bounded event polling interval required')
+        if runtimes is None:runtimes=RUNTIMES
+        if type(runtimes) not in (set,frozenset,tuple) or len(runtimes)>1024:
+            raise ValueError('Trusted runtime allowlist required')
+        try:
+            for runtime in runtimes:guest_profile_for(runtime)
+        except AccessDenied:
+            raise ValueError('Trusted runtime allowlist required') from None
+        self.runtimes=frozenset(runtimes)
         self.workers,self.events,self.registry=workers,events,workers.registry
         self.prepare_input,self.persist_answer,self.budget_for=prepare_input,persist_answer,budget_for
         self.poll_seconds=poll_seconds
@@ -130,7 +138,7 @@ class BrowserRuns:
 
     async def start(self,owner,conversation,question,runtime='pi'):
         if self._closed:raise AccessDenied()
-        if runtime not in RUNTIMES:raise ValueError('Unsupported agent runtime')
+        if type(runtime) is not str or runtime not in self.runtimes:raise ValueError('Unsupported agent runtime')
         if (type(question) is not str or not question.strip() or '\x00' in question
                 or len(question.encode('utf-8'))>16384):
             raise ValueError('Question must contain at most 16 KiB of text')
