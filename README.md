@@ -695,7 +695,8 @@ disposable test database in `~/.config/gmail-search/test.env` (copy `deploy/exam
 - **Gmail API** — message download with OAuth2, batch requests, incremental sync
 - **Google Drive API** — body-linked Drive docs ingested as attachments
 - **Gemini embedding-2-preview** — text + multimodal embeddings (3072 dims)
-- **Gemini Flash Lite / 3.1 Pro Preview** — chat agent, conditional reranker, topic auto-labeling, deep-mode sub-agents
+- **Manifest Harness** — configured generation, OCR, reranking, agent loops, and Jev, with model selection and fallback routes managed by the router
+- **Direct model backends** — legacy generation paths when Manifest is unconfigured
 - **ScaNN (sharded)** — Google's vector similarity search, bounded-RAM builder
 - **Postgres + ParadeDB pg_search** — storage + Tantivy BM25, precomputed tables, query cache, job heartbeats
 - **SymSpell** — local corpus-trained spell correction
@@ -714,17 +715,16 @@ disposable test database in `~/.config/gmail-search/test.env` (copy `deploy/exam
 
 ## Privacy
 
-Your email stays on your machine. The only data sent externally:
+Mailbox storage and indexes stay on your machine. Model-enabled features send selected content to their configured services:
 
-- **Embedding text** to Gemini API (vector representations)
-- **Search queries** to Gemini API (query embedding on cache miss; conditional reranking)
-- **Topic summaries** to Gemini Flash Lite (one-time at reindex)
-- **Chat / deep-mode prompts** to Gemini (only when you use those features)
-- **Invite-shaped emails** to OpenRouter (Ministral 8B) for the crawl invite guard, and **message text** to OpenRouter (Nova Lite) for atomic-fact extraction behind `find_facts` — both skippable (`GMAIL_INVITE_GUARD_DISABLE=1`, `GMS_PROPOSITIONIZE_DISABLED=1`)
+- **Embedding text and images, plus query embeddings** go directly to the Gemini API.
+- **Generation with Manifest configured** sends prompts and relevant mail excerpts, attachment images, summaries, or tool results through the project Harness to the selected upstream model. This includes chat, deep analysis, OCR, reranking, topic/alias labeling, invitation classification, and fact extraction.
+- **Jev** receives the questions and evidence state supplied by effort routing or the judge tool, through the configured Harness sidecar.
+- **Without Manifest**, the configured legacy local or direct-provider backends handle those generation jobs.
 - **Sign-in and Gmail access** go through your silver-oauth broker, which holds the Google refresh tokens
-- **MCP tool calls + results** to Anthropic — only if you connect Claude over the MCP server. The email content Claude requests (search hits, thread bodies, attachments) is returned to the connected Claude client; nothing is sent to Anthropic unless you use that connection.
+- **MCP tool results** are returned to the connected client when it requests search hits, thread bodies, attachments, or other mailbox tools.
 - **Crawled URLs** — fetched directly from the originating sites (no third-party proxy)
 
-Spell correction, abbreviation expansion, query caching, and per-thread summaries (when using Ollama/vLLM) are fully local — no API calls.
+Spell correction and query caching run locally. Co-occurrence alias mining is local; LLM alias mining uses the configured generation backend. Per-thread summaries run locally when Manifest is unset and Ollama or vLLM is selected.
 
-No email content is stored by Google's API (Gemini API data is not used for training). Google refresh tokens live in the broker, never on this host. Postgres lives on your machine. The `data/` directory containing the DB cluster, attachments, indexes, and deep-analysis artifacts is gitignored.
+Google refresh tokens live in the broker, never on this host. Postgres lives on your machine. The `data/` directory containing the DB cluster, attachments, indexes, and deep-analysis artifacts is gitignored.
