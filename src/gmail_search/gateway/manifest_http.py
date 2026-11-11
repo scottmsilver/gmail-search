@@ -2,7 +2,7 @@
 
 The native compiler owns guest request validation. This transport owns the fixed
 router destination, run routing context, authoritative served identity, and the
-router's translated cache-read accounting. Validation copies may be normalized;
+router's translated cache accounting. Validation copies may be normalized;
 forwarded event payloads, tool arguments, and thinking signatures are untouched.
 """
 from contextlib import asynccontextmanager
@@ -16,11 +16,12 @@ from gmail_search.manifest import ManifestConfig
 from .inference import MAX_REQUEST_BYTES
 from .provider import ProviderPaymentRequired
 from .provider_http import (
-    ProviderProtocolError, _ENDPOINT, _Events, _SSE, _integer, _unique_object, _usage,
+    ProviderProtocolError, _ENDPOINT, _Events, _SSE, _integer, _object, _unique_object, _usage,
 )
 
 _IDENTITY = re.compile(r'[A-Za-z0-9_.-]{1,64}/[A-Za-z0-9_./:-]{1,256}\Z')
 _PREFIX = '[🦚 Manifest M'
+_CACHE_TTLS = ('ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens')
 
 
 def _identity(provider, model):
@@ -39,6 +40,24 @@ def _identity(provider, model):
     return identity
 
 
+def _created_tokens(usage, previous, previous_details):
+    """Validate standard cache-write snapshots, with optional TTL breakdown."""
+    total = (_integer(usage['cache_creation_input_tokens'])
+        if 'cache_creation_input_tokens' in usage else previous)
+    details = usage.get('cache_creation')
+    if details is not None:
+        _object(details, '', ' '.join(_CACHE_TTLS))
+        snapshot = {key: _integer(details.get(key, 0)) for key in _CACHE_TTLS}
+        if any(count < previous_details.get(key, 0) for key, count in snapshot.items()):
+            raise ProviderProtocolError()
+        detailed_total = sum(snapshot.values())
+        if 'cache_creation_input_tokens' in usage and detailed_total != total:
+            raise ProviderProtocolError()
+        total = detailed_total
+        return total, snapshot
+    return total, previous_details
+
+
 class _ManifestEvents(_Events):
     """Apply router-specific identity/usage checks around the native grammar."""
 
@@ -47,7 +66,8 @@ class _ManifestEvents(_Events):
         self.provider, model = identity.split('/', 1)
         super().__init__({**body, 'model': model})
         self.input_limit = input_limit
-        self.uncached = self.cached = 0
+        self.uncached = self.cached = self.created = 0
+        self.created_details = {}
         self.prefix = ''
         self.prefix_decided = False
         self.pending = []
@@ -56,21 +76,28 @@ class _ManifestEvents(_Events):
     def _account(self, usage, *, start):
         if type(usage) is not dict:
             raise ProviderProtocolError()
-        # Check the original required fields before adding the conservative
-        # total. Only cache reads differ from the qualified native contract.
-        _usage({**usage, **({'cache_read_input_tokens': 0}
-            if 'cache_read_input_tokens' in usage else {})}, start=start)
+        created, created_details = _created_tokens(usage, self.created, self.created_details)
+        # Only standard router cache accounting differs from the direct native
+        # grammar. Unknown billing dimensions still reach its strict validator.
+        normalized = dict(usage)
+        for key in ('cache_read_input_tokens', 'cache_creation_input_tokens'):
+            if key in normalized:
+                normalized[key] = 0
+        if usage.get('cache_creation') is not None:
+            normalized['cache_creation'] = {key: 0 for key in usage['cache_creation']}
+        _usage(normalized, start=start)
         uncached = _integer(usage['input_tokens']) if 'input_tokens' in usage else self.uncached
-        cached = usage.get('cache_read_input_tokens')
-        cached = (0 if start else self.cached) if cached is None else _integer(cached)
-        if uncached < self.uncached or cached < self.cached or uncached + cached > self.input_limit:
+        cached = (_integer(usage['cache_read_input_tokens'])
+            if 'cache_read_input_tokens' in usage else self.cached)
+        if (uncached < self.uncached or cached < self.cached or created < self.created
+                or uncached + cached + created > self.input_limit):
             raise ProviderProtocolError()
-        self.uncached, self.cached = uncached, cached
-        # Anthropic's input_tokens excludes cache reads. The strict native
-        # parser sees the conservative total once; guests see the original wire.
-        normalized = {**usage, 'input_tokens': uncached + cached}
-        if 'cache_read_input_tokens' in normalized:
-            normalized['cache_read_input_tokens'] = 0
+        self.uncached, self.cached, self.created = uncached, cached, created
+        self.created_details = created_details
+        # Cache writes cost up to twice ordinary input (1h TTL). Physical
+        # context above is distinct from this conservative charge; guests see
+        # the original usage and signed event bytes, never this private copy.
+        normalized['input_tokens'] = uncached + cached + 2 * created
         return normalized
 
     def accept(self, lines):

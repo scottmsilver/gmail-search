@@ -43,7 +43,8 @@ class ManifestProfile(ProviderProfile):
 
     def __post_init__(self):
         super().__post_init__()
-        if (self.model not in ('auto','claude-sonnet-4-6') or self.effort is not None
+        if (self.input_token_limit<2 or self.input_token_limit%2
+                or self.model not in ('auto','claude-sonnet-4-6') or self.effort is not None
                 or self.client_profile not in (PI_CLIENT_PROFILE,'claude-2.1.272')
                 or self.session_key is not None and (type(self.session_key) is not str
                     or not re.fullmatch('[a-f0-9]{32}',self.session_key))
@@ -76,7 +77,7 @@ class ManifestRunService(AnthropicRunService):
 
     def _transport_for(self,profile):
         return self.transport.for_profile(session_key=profile.session_key,tier=profile.tier,
-            allowed_models=profile.allowed_models,input_limit=profile.input_token_limit)
+            allowed_models=profile.allowed_models,input_limit=profile.input_token_limit//2)
 
 
 def manifest_binders(service,rates,router):
@@ -87,14 +88,15 @@ def manifest_binders(service,rates,router):
         step=2 if runtime=='pi_manifest_gemini' else 4 if runtime=='pi_manifest_gemini_argon' else None
         if step is not None and not all(name in routes for name in STEP_TIERS):
             raise ValueError('Manifest Gemini routes require every escalation tier.')
-        profile=ManifestProfile(model='auto',input_token_limit=INPUT_CEILING,
+        # Reserve twice the physical context: standard 1h cache writes cost 2x.
+        profile=ManifestProfile(model='auto',input_token_limit=2*INPUT_CEILING,
             output_token_limit=OUTPUT_CEILING,input_units_per_token=rates.input_units_per_token,
             output_units_per_token=rates.output_units_per_token,client_profile=PI_CLIENT_PROFILE,
             timeout_seconds=180,tier=None if tier=='default' else tier,
             allowed_models=routes[tier],escalation_step=step)
         binders[runtime]=_binder(service,profile,router if runtime=='pi_manifest_gemini' else None)
     if 'claude-code' in routes:
-        profile=ManifestProfile(model='claude-sonnet-4-6',input_token_limit=INPUT_CEILING,
+        profile=ManifestProfile(model='claude-sonnet-4-6',input_token_limit=2*INPUT_CEILING,
             output_token_limit=4096,input_units_per_token=rates.input_units_per_token,
             output_units_per_token=rates.output_units_per_token,client_profile='claude-2.1.272',
             timeout_seconds=180,tier='claude-code',allowed_models=routes['claude-code'])

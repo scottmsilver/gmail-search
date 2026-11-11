@@ -149,8 +149,104 @@ async def test_cache_reads_count_once_with_cumulative_updates_and_preserve_origi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('creation', [
+    {'cache_creation_input_tokens': 9},
+    {'cache_creation_input_tokens': 9, 'cache_creation': None},
+    {'cache_creation_input_tokens': 9, 'cache_creation': {'ephemeral_5m_input_tokens': 9}},
+    {'cache_creation_input_tokens': 9, 'cache_creation': {'ephemeral_1h_input_tokens': 9}},
+    {'cache_creation_input_tokens': 9, 'cache_creation': {
+        'ephemeral_5m_input_tokens': 4, 'ephemeral_1h_input_tokens': 5}},
+    {'cache_creation': {'ephemeral_5m_input_tokens': 4, 'ephemeral_1h_input_tokens': 5}},
+])
+async def test_standard_cache_creation_is_weighted_and_original_wire_preserved(creation):
+    source = frames(usage={'input_tokens': 7, 'cache_read_input_tokens': 5,
+                           'output_tokens': 1, **creation})
+    async with client_for(Wire(source)) as client:
+        result, usage = await collect(bound(client, input_limit=21))
+    assert result == source and usage == ProviderUsage(30, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('final', 'expected'), [
+    ({'output_tokens': 3}, 30),
+    ({'output_tokens': 3, 'cache_creation_input_tokens': 9}, 30),
+    ({'output_tokens': 3, 'cache_creation_input_tokens': 12}, 36),
+    ({'output_tokens': 3, 'cache_creation': {'ephemeral_1h_input_tokens': 9}}, 30),
+    ({'output_tokens': 3, 'cache_creation_input_tokens': 12,
+      'cache_creation': {'ephemeral_5m_input_tokens': 4, 'ephemeral_1h_input_tokens': 8}}, 36),
+])
+async def test_cache_creation_cumulative_delta_counts_once(final, expected):
+    source = frames(usage={'input_tokens': 7, 'cache_read_input_tokens': 5,
+                           'cache_creation_input_tokens': 9, 'output_tokens': 1}, final_usage=final)
+    # Repeated cumulative delta values are snapshots, never additional charges.
+    source.insert(-1, source[-2])
+    async with client_for(Wire(source)) as client:
+        result, usage = await collect(bound(client))
+    assert result == source and usage == ProviderUsage(expected, 3)
+
+
+@pytest.mark.asyncio
+async def test_cache_creation_weighted_usage_can_reach_twice_physical_context():
+    source = frames(usage={'input_tokens': 0, 'cache_creation_input_tokens': 100,
+                           'output_tokens': 1})
+    async with client_for(Wire(source)) as client:
+        _, usage = await collect(bound(client, input_limit=100))
+    assert usage == ProviderUsage(200, 3)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['start', 'delta'])
+@pytest.mark.parametrize('creation', [
+    {'cache_creation_input_tokens': -1},
+    {'cache_creation_input_tokens': True},
+    {'cache_creation_input_tokens': None},
+    {'cache_creation_input_tokens': 1.5},
+    {'cache_creation': {'ephemeral_5m_input_tokens': -1}},
+    {'cache_creation': {'ephemeral_1h_input_tokens': True}},
+    {'cache_creation': {'ephemeral_1h_input_tokens': None}},
+    {'cache_creation': {'ephemeral_2h_input_tokens': 9}},
+    {'cache_creation': {'ephemeral_5m_input_tokens': 9, 'unknown': 0}},
+    {'cache_creation_input_tokens': 9, 'cache_creation': {'ephemeral_5m_input_tokens': 8}},
+    {'cache_creation_input_tokens': 0, 'cache_creation': {'ephemeral_1h_input_tokens': 1}},
+    {'cache_creation_input_tokens': 9, 'cache_creation': {}},
+    {'cache_creation': []},
+])
+async def test_invalid_cache_creation_counts_and_breakdowns_fail_closed(stage, creation):
+    source = frames(usage={'input_tokens': 7, 'output_tokens': 1,
+                           **(creation if stage == 'start' else {})},
+                    final_usage={'output_tokens': 3, **(creation if stage == 'delta' else {})})
+    async with client_for(Wire(source)) as client:
+        with pytest.raises(ProviderProtocolError):
+            await collect(bound(client))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('final', [
+    {'cache_creation_input_tokens': 8},
+    {'cache_creation': {'ephemeral_5m_input_tokens': 8}},
+])
+async def test_cache_creation_cannot_decrease(final):
+    source = frames(usage={'input_tokens': 7, 'cache_creation_input_tokens': 9,
+                           'output_tokens': 1}, final_usage={'output_tokens': 3, **final})
+    async with client_for(Wire(source)) as client:
+        with pytest.raises(ProviderProtocolError):
+            await collect(bound(client))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stage', ['start', 'delta'])
+async def test_physical_context_limit_includes_uncached_read_and_creation(stage):
+    source = frames(usage={'input_tokens': 7, 'cache_read_input_tokens': 5,
+                           'cache_creation_input_tokens': 10 if stage == 'start' else 9,
+                           'output_tokens': 1},
+                    final_usage={'output_tokens': 3, 'cache_creation_input_tokens': 10})
+    async with client_for(Wire(source)) as client:
+        with pytest.raises(ProviderProtocolError):
+            await collect(bound(client, input_limit=21))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('mutation', [
-    {'cache_creation_input_tokens': 1}, {'cache_creation': {'ephemeral_5m_input_tokens': 1}},
     {'server_tool_use': {'web_search_requests': 1}}, {'service_tier': 'priority'}, {'speed': 'fast'},
     {'unknown_billable': 1}, {'output_tokens_details': {'thinking_tokens': 4}},
     {'cache_read_input_tokens': True}, {'cache_read_input_tokens': -1},
@@ -352,3 +448,44 @@ async def test_successful_prefix_flush_preserves_each_wire_frame():
     async with client_for(Wire(source)) as client:
         result, _ = await collect(bound(client))
     assert result == source
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('final', [
+    {'ephemeral_5m_input_tokens': 3, 'ephemeral_1h_input_tokens': 9},
+    {'ephemeral_5m_input_tokens': 8, 'ephemeral_1h_input_tokens': 4},
+    {'ephemeral_1h_input_tokens': 12},
+    {'ephemeral_5m_input_tokens': 12},
+])
+@pytest.mark.parametrize('intermediate', [None, {'output_tokens': 2},
+    {'output_tokens': 2, 'cache_creation': None, 'cache_creation_input_tokens': 10}])
+async def test_cache_creation_ttl_counters_cannot_decrease_when_total_grows(final, intermediate):
+    source = frames(usage={'input_tokens': 7, 'output_tokens': 1,
+        'cache_creation_input_tokens': 9,
+        'cache_creation': {'ephemeral_5m_input_tokens': 4, 'ephemeral_1h_input_tokens': 5}},
+        final_usage={'output_tokens': 3, 'cache_creation_input_tokens': 12,
+                     'cache_creation': final})
+    if intermediate is not None:
+        source.insert(-2, event('message_delta', delta={'stop_reason': 'end_turn'}, usage=intermediate))
+    async with client_for(Wire(source)) as client:
+        with pytest.raises(ProviderProtocolError):
+            await collect(bound(client))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('final', [
+    {'output_tokens': 3},
+    {'output_tokens': 3, 'cache_creation': None},
+    {'output_tokens': 3, 'cache_creation_input_tokens': 12},
+    {'output_tokens': 3, 'cache_creation_input_tokens': 12, 'cache_creation': {
+        'ephemeral_5m_input_tokens': 4, 'ephemeral_1h_input_tokens': 8}},
+])
+async def test_cache_creation_ttl_snapshot_retains_optional_breakdown_behavior(final):
+    source = frames(usage={'input_tokens': 7, 'output_tokens': 1,
+        'cache_creation_input_tokens': 9,
+        'cache_creation': {'ephemeral_5m_input_tokens': 4, 'ephemeral_1h_input_tokens': 5}},
+        final_usage=final)
+    expected = 31 if final.get('cache_creation_input_tokens') == 12 else 25
+    async with client_for(Wire(source)) as client:
+        result, usage = await collect(bound(client))
+    assert result == source and usage == ProviderUsage(expected, 3)

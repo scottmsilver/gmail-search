@@ -77,6 +77,21 @@ def test_router_model_discovery_keeps_explicit_picker_choices():
     assert _runtime('pi','google/gemini-4-argon',available) is None
 
 
+def test_manifest_binders_reserve_worst_case_cache_writes_before_dispatch():
+    from gmail_search.gateway.manifest import INPUT_CEILING,ManifestRunService,manifest_binders
+    profiles=[]
+    service=SimpleNamespace(manifest_routes=routes(),bind_profile=lambda run,profile:profiles.append(profile))
+    binders=manifest_binders(service,SimpleNamespace(input_units_per_token=5,output_units_per_token=25),None)
+    for bind in binders.values():
+        bind('a'*32)
+    assert len(profiles)==7
+    adapter=object.__new__(ManifestRunService)
+    adapter.transport=SimpleNamespace(for_profile=lambda **kwargs:kwargs)
+    for profile in profiles:
+        assert profile.input_token_limit==2*INPUT_CEILING
+        assert adapter._transport_for(profile)['input_limit']==INPUT_CEILING
+
+
 def test_router_guest_profile_has_only_a_run_capability():
     import importlib,sys
     from pathlib import Path
@@ -91,7 +106,7 @@ def test_router_guest_profile_has_only_a_run_capability():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('outcome', ['success', 'malformed', 'cancel'])
+@pytest.mark.parametrize('outcome', ['success', 'cache_write', 'malformed', 'cancel'])
 async def test_manifest_service_reserves_before_dispatch_and_settles_cache_or_failure(tmp_path, outcome):
     from gmail_search.gateway.manifest import ManifestProfile, ManifestRunService
     from gmail_search.gateway.manifest_http import ManifestHTTPTransport
@@ -112,7 +127,9 @@ async def test_manifest_service_reserves_before_dispatch_and_settles_cache_or_fa
         async def __aiter__(self):
             yield event('message_start',message={'id':'msg1','type':'message','role':'assistant',
                 'model':'claude-sonnet-5-5','content':[],
-                'usage':{'input_tokens':7,'cache_read_input_tokens':5,'output_tokens':1}})
+                'usage':{'input_tokens':7,'cache_read_input_tokens':5,'output_tokens':1,
+                    **({'cache_creation_input_tokens':8,'cache_creation':{'ephemeral_5m_input_tokens':8}}
+                       if outcome=='cache_write' else {})}})
             if outcome=='cancel':
                 await asyncio.Event().wait()
             if outcome=='malformed':
@@ -149,4 +166,4 @@ async def test_manifest_service_reserves_before_dispatch_and_settles_cache_or_fa
             with pytest.raises(RuntimeError,match='Provider transport failed'):await task
         else:
             assert await task
-    assert closed and spend()==(0,135 if outcome=='success' else 750)
+    assert closed and spend()==(0,135 if outcome=='success' else 215 if outcome=='cache_write' else 750)
