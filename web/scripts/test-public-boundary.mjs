@@ -3,6 +3,8 @@ import {test} from 'node:test';
 import {tsImport} from 'tsx/esm/api';
 const mod = await tsImport(new URL('../lib/publicBoundary.ts', import.meta.url).pathname, import.meta.url);
 const {publicRoute, publicRequestDenied} = mod.default ?? mod;
+const originMod = await tsImport(new URL('../lib/originSecurity.ts', import.meta.url).pathname, import.meta.url);
+const {rejectUnsafeOrigin} = originMod.default ?? originMod;
 const origin = 'https://gms.oursilverfamily.com';
 process.env.PYTHON_API_URL = 'http://backend.test';
 const request = (path, method='GET', extra={}, body) => new Request(origin+path, {method, headers:{host:'gms.oursilverfamily.com',origin,...extra}, ...(body ? {body,duplex:'half'} : {})});
@@ -121,4 +123,48 @@ test('conversation pages /c/<id> are UI pages; malformed ids and deeper paths ar
   for (const site of ['same-origin','cross-site']) for (const path of ['/c/a1b2c3d4e5f6','/c/abc-DEF_123']) assert.equal(publicRequestDenied(navigation(path,site)),null);
   for (const path of ['/c/','/c/abc','/c/a1b2c3d4e5f6/x','/c/a1b2c3d4e5f6.js','/c/'+'a'.repeat(65)]) assert.equal(publicRequestDenied(navigation(path,'same-origin')).status,404);
  } finally { delete process.env.GMS_PUBLIC_ORIGIN; }
+});
+test('consent POST navigation allows Origin: null only with same-origin document Fetch Metadata and worker routes flag', () => {
+ process.env.GMS_PUBLIC_ORIGIN = origin;
+ const consentHeaders = {
+  host: 'gms.oursilverfamily.com',
+  origin: 'null',
+  'sec-fetch-site': 'same-origin',
+  'sec-fetch-mode': 'navigate',
+  'sec-fetch-dest': 'document',
+ };
+ const consentPost = (path = '/api/auth/connect-gmail', headers = consentHeaders) =>
+  new Request(origin + path, { method: 'POST', headers });
+ const withoutHeader = (name) => {
+  const headers = { ...consentHeaders };
+  delete headers[name];
+  return headers;
+ };
+ try {
+  delete process.env.GMS_FULL_WORKER_ROUTES;
+  assert.equal(publicRequestDenied(consentPost())?.status, 403);
+  assert.equal(rejectUnsafeOrigin(consentPost())?.status, 403);
+
+  process.env.GMS_FULL_WORKER_ROUTES = '1';
+  assert.equal(publicRequestDenied(consentPost()), null);
+  assert.equal(rejectUnsafeOrigin(consentPost()), null);
+
+  const rejected = [
+   ['/api/auth/connect-gmail', { ...consentHeaders, 'sec-fetch-site': 'cross-site' }],
+   ['/api/auth/connect-gmail', { ...consentHeaders, 'sec-fetch-site': 'same-site' }],
+   ['/api/auth/connect-gmail', { ...consentHeaders, 'sec-fetch-site': 'none' }],
+   ['/api/auth/connect-gmail', withoutHeader('sec-fetch-site')],
+   ['/api/auth/connect-gmail', { ...consentHeaders, 'sec-fetch-mode': 'cors' }],
+   ['/api/auth/connect-gmail', { ...consentHeaders, 'sec-fetch-dest': 'iframe' }],
+   ['/api/chat', consentHeaders],
+   ['/api/auth/logout', consentHeaders],
+  ];
+  for (const [path, headers] of rejected) {
+   assert.equal(publicRequestDenied(consentPost(path, headers))?.status, 403);
+   assert.equal(rejectUnsafeOrigin(consentPost(path, headers))?.status, 403);
+  }
+ } finally {
+  delete process.env.GMS_FULL_WORKER_ROUTES;
+  delete process.env.GMS_PUBLIC_ORIGIN;
+ }
 });

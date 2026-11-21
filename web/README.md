@@ -44,8 +44,12 @@ backend session authentication, and a 256 KiB body limit counted from the stream
 before parsing or logging. Middleware also applies host/header checks to pages.
 The reverse proxy must remove incoming Next internal routing headers before
 Next handles the request, especially `x-middleware-subrequest`. OAuth login and
-callback GETs work without an existing session. Admin, jobs, logs, diagnostic,
-battle, and direct agent APIs are unavailable publicly.
+callback GETs work without an existing session; when `GMS_FULL_WORKER_ROUTES=1`
+enables invited consent, same-origin top-level `POST /api/auth/connect-gmail`
+form navigations (`Origin: null` under `Referrer-Policy: no-referrer`) require
+`Sec-Fetch-Site: same-origin`, `Sec-Fetch-Mode: navigate`, and
+`Sec-Fetch-Dest: document`. Admin, jobs, logs, diagnostic, battle, and direct
+agent APIs are unavailable publicly.
 
 The public chat UI presents Gemini with Gmail retrieval tools. It ignores saved
 private model settings, disables battles, and relies on the public backend to

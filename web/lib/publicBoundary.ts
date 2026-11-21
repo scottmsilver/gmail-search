@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
 import { CONVERSATION_PATH_RE } from "./conversationUrl";
+import { isSameOriginConsentNavigation } from "./originSecurity";
 import { authenticatedUserId, privateHeaders } from "./requestSecurity";
 
 export const publicResponseHeaders = { ...privateHeaders, "Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY" };
@@ -37,7 +38,11 @@ export function publicRequestDenied(req: Request): Response | null {
   }
   const path = new URL(req.url).pathname;
   const supplied = req.headers.get("origin");
-  if ((supplied && supplied !== origin.origin) || (!supplied && !["GET", "HEAD"].includes(req.method))) return fail(403, "Invalid request origin");
+  const validOrigin =
+    supplied === origin.origin ||
+    (!supplied && ["GET", "HEAD"].includes(req.method)) ||
+    isSameOriginConsentNavigation(req);
+  if (!validOrigin) return fail(403, "Invalid request origin");
   const site = req.headers.get("sec-fetch-site");
   if (site !== null && !["none", "same-origin", "same-site", "cross-site"].includes(site)) return fail(403, "Invalid request site");
   // OAuth redirects retain cross-site metadata when they reach the landing page.
