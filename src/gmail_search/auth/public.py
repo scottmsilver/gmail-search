@@ -221,6 +221,7 @@ def consume_handoff(token: str, nonce: str) -> tuple[dict, str]:
                     "jti",
                 ],
                 "strict_aud": True,
+                "verify_iat": False,
             },
         )
         if any(
@@ -231,7 +232,7 @@ def consume_handoff(token: str, nonce: str) -> tuple[dict, str]:
         if type(payload["iat"]) is not int or type(payload["exp"]) is not int:
             raise ValueError()
         now = time.time()
-        if not (payload["iat"] <= now < payload["exp"] and 0 < payload["exp"] - payload["iat"] <= 60):
+        if not (payload["iat"] <= now + 10 and now < payload["exp"] and 0 < payload["exp"] - payload["iat"] <= 60):
             raise ValueError()
         if payload["email_verified"] is not True or not nonce or not hmac.compare_digest(payload["nonce"], nonce):
             raise ValueError()

@@ -16,14 +16,20 @@ Design:
     in-memory dicts (v1; lost on restart — Claude silently re-runs DCR + the
     OAuth dance, which is a clean 401 -> re-auth, never a 500).
   - `authorize()` does NOT mint a code. It stashes the OAuth params under an
-    integrity-protected `state` token (HS256, signed with a server secret) and
-    returns the broker `/start?return_url=...` URL. The SDK turns that string
-    into a 302.
+    integrity-protected `state` token (HS256, signed with a server secret),
+    generates a browser-binding cookie value (`__Host-gms_mcp_oauth`) and
+    records `(state_token, binding_hash)` keyed by `nonce`, and returns the
+    identity broker `/identity/start?app=...&return_url=...&nonce=...` URL
+    (with no query string on `return_url`). The SDK turns that string into
+    a 302, and the `/authorize` wrapper attaches the `Set-Cookie`.
   - The `/oauth/callback` handler (registered as an unauthenticated
     `custom_route` on the FastMCP app) verifies the broker handoff JWT
-    *strictly* (require exp), enforces the owner-email gate, decodes the signed
-    state, and only THEN mints + stores the authorization code and 302s back to
-    the client's `redirect_uri` with `code` + the client's original `state`.
+    *strictly* (`iss`, `aud`, `sub`, `email`, `email_verified`, `iat`, `exp`,
+    `nonce`, and single-use `jti` replay protection), checks the
+    `__Host-gms_mcp_oauth` cookie binding, enforces the owner-email gate,
+    consumes the signed state, and only THEN mints + stores the authorization
+    code and 302s back to the client's `redirect_uri` with `code` + the
+    client's original `state`.
 
 PKCE: we persist `params.code_challenge` on the AuthorizationCode; the SDK
 TokenHandler recomputes BASE64URL(SHA256(verifier)) and compares. redirect_uri
@@ -33,9 +39,13 @@ redirect_uri check passes automatically.
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
+import hmac
 import logging
 import os
 import secrets
+import threading
 import time
 import urllib.parse
 from typing import Any, Optional
@@ -46,6 +56,7 @@ from mcp.server.auth.provider import (  # noqa: F401
     AuthorizationParams,
     AuthorizeError,
     RefreshToken,
+    RegistrationError,
     TokenError,
     construct_redirect_uri,
 )
@@ -63,6 +74,119 @@ _STATE_TTL_SECONDS = 600  # 10 minutes; broker round-trip is much shorter.
 
 _AUTH_CODE_TTL_SECONDS = 5 * 60
 _ACCESS_TOKEN_TTL_SECONDS = 60 * 60
+
+MCP_OAUTH_COOKIE = "__Host-gms_mcp_oauth"
+_DEFAULT_IDENTITY_APP = "gmail-mcp"
+_DEFAULT_ALLOWED_REDIRECT_HOSTS = "claude.ai,claude.com"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_HANDOFF_REQUIRED_CLAIMS = (
+    "iss",
+    "aud",
+    "sub",
+    "email",
+    "email_verified",
+    "iat",
+    "exp",
+    "nonce",
+    "jti",
+)
+_MAX_PENDING_FLOWS = 4096
+_MAX_REPLAY_ENTRIES = 4096
+_flow_lock = threading.Lock()
+_pending_flows: dict[str, tuple[float, str, str]] = {}
+_handoff_replays: dict[str, float] = {}
+_pending_oauth_cookie: contextvars.ContextVar[Optional[list[str]]] = contextvars.ContextVar(
+    "_pending_oauth_cookie", default=None
+)
+
+
+def _identity_app() -> str:
+    raw = (os.environ.get("GMAIL_MCP_IDENTITY_APP") or _DEFAULT_IDENTITY_APP).strip()
+    return raw or _DEFAULT_IDENTITY_APP
+
+
+def _identity_broker_url() -> str:
+    for name in (
+        "GMAIL_MCP_IDENTITY_BROKER_URL",
+        "GMS_IDENTITY_BROKER_URL",
+        "SILVER_OAUTH_BROKER_URL",
+    ):
+        raw = (os.environ.get(name) or "").strip()
+        if raw:
+            return raw.rstrip("/")
+    raise RuntimeError(
+        "GMAIL_MCP_IDENTITY_BROKER_URL (or GMS_IDENTITY_BROKER_URL / SILVER_OAUTH_BROKER_URL) must be set"
+    )
+
+
+def _identity_handoff_secret() -> str:
+    for name in (
+        "GMAIL_MCP_IDENTITY_HANDOFF_SECRET",
+        "GMS_IDENTITY_HANDOFF_SECRET",
+        "BROKER_HANDOFF_SECRET",
+    ):
+        raw = os.environ.get(name)
+        if raw:
+            if len(raw.encode("utf-8")) < 32:
+                raise RuntimeError(f"{name} must be at least 32 bytes")
+            return raw
+    raise RuntimeError(
+        "GMAIL_MCP_IDENTITY_HANDOFF_SECRET (or GMS_IDENTITY_HANDOFF_SECRET / BROKER_HANDOFF_SECRET) must be set"
+    )
+
+
+def _binding_hash(binding: str) -> str:
+    return hashlib.sha256(binding.encode("utf-8")).hexdigest()
+
+
+def _store_pending_flow(nonce: str, state_token: str, binding_hash: str) -> None:
+    now = time.time()
+    with _flow_lock:
+        for key in [k for k, (expiry, _, _) in _pending_flows.items() if expiry <= now]:
+            del _pending_flows[key]
+        if len(_pending_flows) >= _MAX_PENDING_FLOWS:
+            raise AuthorizeError("temporarily_unavailable", "too many pending authorizations")
+        _pending_flows[nonce] = (now + _STATE_TTL_SECONDS, state_token, binding_hash)
+
+
+def _consume_pending_flow(nonce: str) -> Optional[tuple[str, str]]:
+    now = time.time()
+    with _flow_lock:
+        for key in [k for k, (expiry, _, _) in _pending_flows.items() if expiry <= now]:
+            del _pending_flows[key]
+        entry = _pending_flows.pop(nonce, None)
+    if entry is None or entry[0] <= now:
+        return None
+    return entry[1], entry[2]
+
+
+def _claim_handoff_jti(jti: str, exp: int, now: float) -> bool:
+    with _flow_lock:
+        for key in [k for k, expiry in _handoff_replays.items() if expiry <= now]:
+            del _handoff_replays[key]
+        if jti in _handoff_replays or len(_handoff_replays) >= _MAX_REPLAY_ENTRIES:
+            return False
+        _handoff_replays[jti] = float(exp)
+        return True
+
+
+def _allowed_redirect_hosts() -> set[str]:
+    raw = os.environ.get("GMAIL_MCP_ALLOWED_REDIRECT_HOSTS", _DEFAULT_ALLOWED_REDIRECT_HOSTS)
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
+def _validate_redirect_uri(raw_uri: str, allowed_hosts: set[str], allow_loopback: bool) -> None:
+    if not raw_uri or any(c.isspace() or ord(c) < 32 for c in raw_uri) or "\\" in raw_uri:
+        raise RegistrationError("invalid_redirect_uri", "malformed redirect_uri")
+    parsed = urllib.parse.urlsplit(raw_uri)
+    host = (parsed.hostname or "").lower()
+    if parsed.username or parsed.password or parsed.fragment or not host:
+        raise RegistrationError("invalid_redirect_uri", "redirect_uri is not allowed")
+    if parsed.scheme == "https" and host in allowed_hosts and parsed.port in (None, 443):
+        return
+    if parsed.scheme == "http" and allow_loopback and host in _LOOPBACK_HOSTS:
+        return
+    raise RegistrationError("invalid_redirect_uri", "redirect_uri host or scheme is not allowed")
 
 
 def owner_email() -> str:
@@ -145,26 +269,31 @@ def _decode_state(token: str) -> Optional[dict[str, Any]]:
         return None
 
 
-def _verify_broker_handoff_strict(handoff: str) -> Optional[dict[str, Any]]:
-    """Strictly verify the broker handoff JWT: pinned HS256, require exp.
-
-    `gmail_search.auth.session.verify_handoff_jwt` does not require exp, so we
-    decode here with options={'require':['exp']} against the same secret to
-    fail closed on a token that omits expiry."""
-    import jwt as _jwt
-
-    from gmail_search.auth.session import _handoff_secret
+def _verify_broker_handoff_strict(
+    handoff: str, *, expected_nonce: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    """Strictly verify the identity broker handoff JWT: pinned HS256,
+    full required claims, issuer/audience pinning, bounded 10s forward skew,
+    max 60s lifetime, optional nonce binding, and atomic single-use `jti`."""
+    from gmail_search.auth.session import verify_strict_handoff_jwt
 
     try:
-        return _jwt.decode(
-            handoff,
-            _handoff_secret(),
-            algorithms=["HS256"],
-            options={"require": ["exp"]},
-        )
-    except _jwt.PyJWTError as exc:
+        secret = _identity_handoff_secret()
+        expected_iss = _identity_broker_url()
+        expected_aud = _identity_app()
+    except RuntimeError as exc:
         logger.warning("broker handoff verification failed: %s", exc)
         return None
+    return verify_strict_handoff_jwt(
+        handoff,
+        secret=secret,
+        expected_iss=expected_iss,
+        expected_aud=expected_aud,
+        required_claims=_HANDOFF_REQUIRED_CLAIMS,
+        expected_nonce=expected_nonce,
+        replays=_handoff_replays,
+        lock=_flow_lock,
+    )
 
 
 class GatedBrokerOAuthProvider:
@@ -210,15 +339,22 @@ class GatedBrokerOAuthProvider:
         return self._store.get_client(client_id)
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        if not client_info.redirect_uris:
+            raise RegistrationError("invalid_redirect_uri", "redirect_uris is required")
+        allowed_hosts = _allowed_redirect_hosts()
+        allow_loopback = os.environ.get("GMAIL_MCP_ALLOW_LOOPBACK_REDIRECT", "").strip() == "1"
+        for uri in client_info.redirect_uris:
+            _validate_redirect_uri(str(uri), allowed_hosts, allow_loopback)
         self._store.put_client(client_info)
 
     # ── /authorize — the gate ──────────────────────────────────────
 
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         """Do NOT mint a code. Stash the (already-validated) OAuth params in a
-        signed state and redirect the user-agent to the broker. The SDK
-        AuthorizationHandler has already validated redirect_uri + scopes
-        against the registered client before calling us."""
+        signed state keyed by a single-use nonce with a browser-binding hash,
+        and redirect the user-agent to `/identity/start`."""
+        nonce = secrets.token_urlsafe(32)
+        binding = secrets.token_urlsafe(32)
         state_token = _encode_state(
             {
                 "client_id": client.client_id,
@@ -228,11 +364,20 @@ class GatedBrokerOAuthProvider:
                 "scopes": params.scopes or [],
                 "client_state": params.state,
                 "resource": params.resource,
-                "nonce": secrets.token_urlsafe(16),
+                "nonce": nonce,
             }
         )
-        return_url = f"{self.callback_url}?broker_state={urllib.parse.quote(state_token)}"
-        query = urllib.parse.urlencode({"return_url": return_url, "scope": "openid,profile,email"})
+        _store_pending_flow(nonce, state_token, _binding_hash(binding))
+        bucket = _pending_oauth_cookie.get()
+        if bucket is not None:
+            bucket.append(binding)
+        query = urllib.parse.urlencode(
+            {
+                "app": _identity_app(),
+                "return_url": self.callback_url,
+                "nonce": nonce,
+            }
+        )
         return f"{self.broker_start_url}?{query}"
 
     def resume_after_broker(self, *, state_token: str, email: str) -> Optional[str]:
@@ -439,10 +584,9 @@ def build_auth_settings():
     from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 
     from gmail_search.agents.mcp_oauth_store import build_default_store
-    from gmail_search.auth.session import broker_url
 
     provider = GatedBrokerOAuthProvider(
-        broker_start_url=broker_url() + "/start",
+        broker_start_url=_identity_broker_url() + "/identity/start",
         callback_url=callback_url(),
         owner=owner_email(),
         # PG-backed when the DB is reachable, so clients/tokens survive
@@ -461,35 +605,107 @@ def build_auth_settings():
     return settings, provider
 
 
+def _authorize_cookie_header(value: str) -> bytes:
+    from starlette.responses import Response as _StarletteResponse
+
+    dummy = _StarletteResponse()
+    dummy.set_cookie(
+        MCP_OAUTH_COOKIE,
+        value,
+        max_age=_STATE_TTL_SECONDS,
+        path="/",
+        httponly=True,
+        secure=True,
+        samesite="lax",
+    )
+    return dummy.headers["set-cookie"].encode("latin-1")
+
+
+def _wrap_authorize_route(starlette_app) -> None:
+    for route in starlette_app.routes:
+        if getattr(route, "path", None) != "/authorize" or getattr(route, "_gms_cookie_wrapped", False):
+            continue
+        inner_app = route.app
+
+        async def wrapped_authorize(scope, receive, send, _inner=inner_app):
+            bucket: list[str] = []
+            tok = _pending_oauth_cookie.set(bucket)
+
+            async def send_with_cookie(message):
+                if (
+                    message["type"] == "http.response.start"
+                    and message.get("status") in (302, 303, 307)
+                    and bucket
+                ):
+                    headers = list(message.get("headers", []))
+                    headers.append((b"set-cookie", _authorize_cookie_header(bucket[0])))
+                    headers.append((b"referrer-policy", b"no-referrer"))
+                    message = {**message, "headers": headers}
+                await send(message)
+
+            try:
+                await _inner(scope, receive, send_with_cookie)
+            finally:
+                _pending_oauth_cookie.reset(tok)
+
+        route.app = wrapped_authorize
+        route._gms_cookie_wrapped = True
+
+
+def _wrap_streamable_http_app(app) -> None:
+    if getattr(app, "_gms_oauth_streamable_wrapped", False):
+        return
+    orig_streamable = app.streamable_http_app
+
+    def wrapped_streamable_http_app():
+        starlette_app = orig_streamable()
+        _wrap_authorize_route(starlette_app)
+        return starlette_app
+
+    app.streamable_http_app = wrapped_streamable_http_app
+    app._gms_oauth_streamable_wrapped = True
+
+
+def _handle_oauth_callback(request, provider: GatedBrokerOAuthProvider):
+    from starlette.responses import JSONResponse, RedirectResponse
+    from gmail_search.auth.session import normalize_email
+
+    handoff = request.query_params.get("silver_oauth")
+    cookie_binding = request.cookies.get(MCP_OAUTH_COOKIE) or ""
+    if not handoff or not cookie_binding:
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
+    claims = _verify_broker_handoff_strict(handoff)
+    if not claims:
+        return JSONResponse({"error": "access_denied"}, status_code=403)
+    pending = _consume_pending_flow(claims["nonce"])
+    if pending is None:
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
+    state_token, expected_hash = pending
+    if not hmac.compare_digest(_binding_hash(cookie_binding), expected_hash):
+        return JSONResponse({"error": "access_denied"}, status_code=403)
+    email = normalize_email(str(claims.get("email") or ""))
+    if not email or email != provider.owner:
+        return JSONResponse({"error": "access_denied"}, status_code=403)
+    redirect = provider.resume_after_broker(state_token=state_token, email=email)
+    if not redirect:
+        return JSONResponse({"error": "invalid_request"}, status_code=400)
+    response = RedirectResponse(redirect, status_code=302)
+    response.delete_cookie(MCP_OAUTH_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 def register_oauth_callback_route(app, provider: GatedBrokerOAuthProvider) -> None:
-    """Mount the unauthenticated /oauth/callback landing route. The handoff JWT
-    is the auth here, so this route is intentionally outside RequireAuthMiddleware.
+    """Mount the unauthenticated /oauth/callback landing route and attach the
+    `__Host-gms_mcp_oauth` cookie wrapper on `/authorize`.
 
     Fails CLOSED (no code issued) on any verification failure and returns
     generic errors so it can't be used as an oracle."""
     from starlette.requests import Request
-    from starlette.responses import JSONResponse, RedirectResponse
+
+    _wrap_streamable_http_app(app)
 
     @app.custom_route("/oauth/callback", methods=["GET"])
     async def oauth_callback(request: Request):  # noqa: ANN001
-        handoff = request.query_params.get("silver_oauth")
-        broker_state = request.query_params.get("broker_state")
-        if not handoff or not broker_state:
-            return JSONResponse({"error": "invalid_request"}, status_code=400)
-
-        claims = _verify_broker_handoff_strict(handoff)
-        if not claims:
-            return JSONResponse({"error": "access_denied"}, status_code=403)
-
-        # The email comes ONLY from the verified handoff JWT — never a request
-        # param — and is normalized before the gate check.
-        from gmail_search.auth.session import normalize_email
-
-        email = normalize_email(str(claims.get("email") or ""))
-        if not email or email != provider.owner:
-            return JSONResponse({"error": "access_denied"}, status_code=403)
-
-        redirect = provider.resume_after_broker(state_token=broker_state, email=email)
-        if not redirect:
-            return JSONResponse({"error": "invalid_request"}, status_code=400)
-        return RedirectResponse(redirect, status_code=302)
+        return _handle_oauth_callback(request, provider)

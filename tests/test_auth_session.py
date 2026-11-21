@@ -15,16 +15,23 @@ HMAC secret the verifier expects.
 
 from __future__ import annotations
 
+import time
+from urllib.parse import parse_qs, urlsplit
+
+import jwt
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from gmail_search.auth.routes import register_auth_routes
+from gmail_search.auth import routes
+from gmail_search.auth.routes import STATE_COOKIE, register_auth_routes
 from gmail_search.auth.session import (
+    SESSION_COOKIE,
     is_email_allowed,
     is_multi_tenant_enabled,
     issue_handoff_jwt_for_test,
     make_session_cookie,
+    verify_handoff_jwt,
 )
 from gmail_search.store.db import get_connection, init_db
 
@@ -55,7 +62,8 @@ def app(db_backend, monkeypatch) -> FastAPI:
 @pytest.fixture
 def client(app) -> TestClient:
     # follow_redirects=False so login/callback 302s are inspectable.
-    return TestClient(app, follow_redirects=False)
+    # HTTPS base_url is required so TestClient sends __Host- Secure cookies.
+    return TestClient(app, base_url="https://testserver", follow_redirects=False)
 
 
 @pytest.fixture
@@ -75,17 +83,18 @@ def _sign_in(client: TestClient, *, user_id: str = "u_test_alice", email: str = 
     Mutates the client's cookie jar (the modern Starlette pattern —
     per-request `cookies=` was deprecated). Tests that need different
     identities across calls should `client.cookies.clear()` first."""
-    client.cookies.set("gms_session", make_session_cookie(user_id=user_id, email=email))
+    client.cookies.set(SESSION_COOKIE, make_session_cookie(user_id=user_id, email=email))
 
 
 @pytest.fixture
 def valid_state(client) -> str:
-    """Pre-set a valid state cookie + return its value so callback
-    tests can build a `&state=…` URL. Mirrors what /login would do
-    in a real round-trip."""
-    state = "test-state-token-xyz123"
-    client.cookies.set("gms_oauth_state", state)
-    return state
+    """Pre-set a valid state cookie + pending nonce entry so callback
+    tests can exercise /api/auth/callback without going through /login."""
+    nonce = "test-nonce-xyz12345678901234567890"
+    routes._pending_nonces[nonce] = (time.time() + routes.STATE_TTL_SECONDS, "/")
+    client.cookies.set(STATE_COOKIE, nonce)
+    yield nonce
+    routes._pending_nonces.pop(nonce, None)
 
 
 # ─── flag-off (single-pool) regression ───────────────────────────────────
@@ -130,7 +139,7 @@ def test_flag_on_no_cookie_401(client, monkeypatch):
 
 def test_flag_on_garbage_cookie_401(client, monkeypatch):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
-    client.cookies.set("gms_session", "not-a-jwt")
+    client.cookies.set(SESSION_COOKIE, "not-a-jwt")
     r = client.get("/api/auth/me")
     assert r.status_code == 401
 
@@ -140,7 +149,7 @@ def test_flag_on_wrong_secret_cookie_401(client, monkeypatch):
     monkeypatch.setenv("GMS_SESSION_SECRET", "different-secret-but-still-32-bytes")
     bad = make_session_cookie(user_id="u_x", email="x@example.com")
     monkeypatch.setenv("GMS_SESSION_SECRET", _TEST_SESSION_SECRET)
-    client.cookies.set("gms_session", bad)
+    client.cookies.set(SESSION_COOKIE, bad)
     r = client.get("/api/auth/me")
     assert r.status_code == 401
 
@@ -200,20 +209,20 @@ def test_login_redirects_to_broker_with_state(client, monkeypatch):
     r = client.get("/api/auth/login?return_url=%2Finbox")
     assert r.status_code in (302, 307)
     location = r.headers["location"]
-    assert location.startswith(f"{_BROKER_URL}/start?")
-    assert "scope=openid%2Cprofile" in location
-    assert "%2Fapi%2Fauth%2Fcallback" in location
-    # /inbox is inside the inner callback URL, so it's double-encoded.
-    assert "inbox" in location
-    # State token is passed as &state= inside the inner callback URL,
-    # so it shows up double-URL-encoded too. Just confirm 'state' is
-    # present somewhere in the chain.
-    assert "state" in location.lower()
-    # And the state cookie is set on us.
-    assert "gms_oauth_state" in r.headers.get("set-cookie", "")
+    assert location.startswith(f"{_BROKER_URL}/identity/start?")
+    parsed = urlsplit(location)
+    params = parse_qs(parsed.query)
+    assert params["app"] == ["gmail-search"]
+    assert params["return_url"] == ["https://testserver/api/auth/callback"]
+    assert "?" not in params["return_url"][0]
+    assert "scope" not in params
+    assert len(params["nonce"][0]) >= 32
+    set_cookie = r.headers.get("set-cookie", "")
+    assert STATE_COOKIE in set_cookie
+    assert "Secure" in set_cookie and "HttpOnly" in set_cookie
 
 
-def test_login_open_redirect_clamped_to_root(client, monkeypatch):
+def test_login_open_redirect_clamped_to_root(client, db_backend, monkeypatch, invited_email):
     """An external return_url must NOT survive past sign-in. Phishing
     via /api/auth/login?return_url=https://evil.example would bounce
     a victim through real broker auth and dump them on evil.example
@@ -222,8 +231,12 @@ def test_login_open_redirect_clamped_to_root(client, monkeypatch):
     r = client.get("/api/auth/login?return_url=https://evil.example/")
     assert r.status_code in (302, 307)
     location = r.headers["location"]
-    # The inner callback's return= should now be %2F, not the external URL.
     assert "evil.example" not in location
+    nonce = parse_qs(urlsplit(location).query)["nonce"][0]
+    handoff = issue_handoff_jwt_for_test(email=invited_email, nonce=nonce)
+    cb = client.get(f"/api/auth/callback?silver_oauth={handoff}")
+    assert cb.status_code in (302, 307)
+    assert cb.headers["location"] == "/"
 
 
 # ─── /api/auth/callback — handoff JWT + state binding ───────────────────
@@ -241,75 +254,83 @@ def test_callback_no_state_cookie_400(client, monkeypatch):
     the login-CSRF / session-swap attack lands."""
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     handoff = issue_handoff_jwt_for_test(email="alice@example.com")
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state=anything")
+    r = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert r.status_code == 400
     assert "state" in r.json()["detail"].lower()
 
 
 def test_callback_state_mismatch_400(client, monkeypatch, valid_state):
-    """Cookie says one state, query says another → 400. Closes the
-    forced-cookie variant of the same attack."""
+    """Unknown cookie nonce -> 400, and mismatched JWT nonce -> 401."""
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
-    handoff = issue_handoff_jwt_for_test(email="alice@example.com")
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state=different-from-cookie")
-    assert r.status_code == 400
+    handoff = issue_handoff_jwt_for_test(email="alice@example.com", nonce="other-nonce")
+    assert client.get(f"/api/auth/callback?silver_oauth={handoff}").status_code == 401
+
+    client.cookies.set(STATE_COOKIE, "unregistered-cookie-nonce")
+    assert client.get(f"/api/auth/callback?silver_oauth={handoff}").status_code == 400
 
 
 def test_callback_garbage_token_401(client, monkeypatch, valid_state):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
-    r = client.get(f"/api/auth/callback?silver_oauth=not-a-jwt&state={valid_state}")
+    r = client.get("/api/auth/callback?silver_oauth=not-a-jwt")
     assert r.status_code == 401
 
 
 def test_callback_handoff_signed_with_wrong_secret_401(client, monkeypatch, valid_state):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     monkeypatch.setenv("BROKER_HANDOFF_SECRET", "wrong-handoff-secret-but-32-bytes-yes")
-    bad_handoff = issue_handoff_jwt_for_test(email="alice@example.com")
+    bad_handoff = issue_handoff_jwt_for_test(email="alice@example.com", nonce=valid_state)
     monkeypatch.setenv("BROKER_HANDOFF_SECRET", _TEST_HANDOFF_SECRET)
-    r = client.get(f"/api/auth/callback?silver_oauth={bad_handoff}&state={valid_state}")
+    r = client.get(f"/api/auth/callback?silver_oauth={bad_handoff}")
     assert r.status_code == 401
 
 
 def test_callback_expired_handoff_401(client, monkeypatch, valid_state):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
-    expired = issue_handoff_jwt_for_test(email="alice@example.com", ttl_seconds=-30)
-    r = client.get(f"/api/auth/callback?silver_oauth={expired}&state={valid_state}")
+    expired = issue_handoff_jwt_for_test(email="alice@example.com", ttl_seconds=-30, nonce=valid_state)
+    r = client.get(f"/api/auth/callback?silver_oauth={expired}")
     assert r.status_code == 401
 
 
 def test_callback_email_not_in_allowlist_403(client, monkeypatch, valid_state):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     monkeypatch.setenv("GMS_ALLOWED_EMAILS", "")
-    handoff = issue_handoff_jwt_for_test(email="stranger@example.com")
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state={valid_state}")
+    handoff = issue_handoff_jwt_for_test(email="stranger@example.com", nonce=valid_state)
+    r = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert r.status_code == 403
-    assert "not allowed" in r.json()["detail"].lower()
+    assert r.json()["detail"] == "This account is not allowed to use this app"
+    assert "stranger@example.com" not in r.text
 
 
-def test_callback_invited_via_db_table_provisions_user(client, db_backend, monkeypatch, invited_email, valid_state):
+def test_callback_invited_via_db_table_provisions_user(client, db_backend, monkeypatch, invited_email):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
-    handoff = issue_handoff_jwt_for_test(email=invited_email, name="Alice")
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state={valid_state}&return=/inbox")
+    login_r = client.get("/api/auth/login?return_url=%2Finbox")
+    nonce = parse_qs(urlsplit(login_r.headers["location"]).query)["nonce"][0]
+    handoff = issue_handoff_jwt_for_test(email=invited_email, name="Alice", sub="google-sub-alice", nonce=nonce)
+    r = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert r.status_code in (302, 307)
     assert r.headers["location"] == "/inbox"
     cookie_header = r.headers.get("set-cookie", "")
-    assert "gms_session=" in cookie_header
+    assert f"{SESSION_COOKIE}=" in cookie_header
+    assert "Secure" in cookie_header and "HttpOnly" in cookie_header
     conn = get_connection(db_backend["db_path"])
     try:
-        row = conn.execute("SELECT email, name FROM users WHERE email = %s", (invited_email,)).fetchone()
+        row = conn.execute("SELECT email, name, google_sub FROM users WHERE email = %s", (invited_email,)).fetchone()
     finally:
         conn.close()
     assert row is not None
     assert row["email"] == invited_email
     assert row["name"] == "Alice"
+    assert row["google_sub"] == "google-sub-alice"
 
 
-def test_callback_open_redirect_clamped(client, monkeypatch, invited_email, valid_state):
-    """`return=` from the broker round-trip must also be clamped — an
-    attacker could tamper with the inner URL's return= mid-flight."""
+def test_callback_open_redirect_clamped(client, monkeypatch, invited_email):
+    """`return_url=` passed into /login is sanitized server-side and stored in
+    pending nonces, so external targets clamp to `/`."""
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
-    handoff = issue_handoff_jwt_for_test(email=invited_email)
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state={valid_state}" f"&return=https://evil.example/x")
+    login_r = client.get("/api/auth/login?return_url=https://evil.example/x")
+    nonce = parse_qs(urlsplit(login_r.headers["location"]).query)["nonce"][0]
+    handoff = issue_handoff_jwt_for_test(email=invited_email, nonce=nonce)
+    r = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert r.status_code in (302, 307)
     assert r.headers["location"] == "/"
 
@@ -319,8 +340,8 @@ def test_callback_invited_via_env_var_provisions_user(client, db_backend, monkey
     sources are union'd."""
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     monkeypatch.setenv("GMS_ALLOWED_EMAILS", "envuser@example.com")
-    handoff = issue_handoff_jwt_for_test(email="envuser@example.com")
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state={valid_state}")
+    handoff = issue_handoff_jwt_for_test(email="envuser@example.com", nonce=valid_state)
+    r = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert r.status_code in (302, 307)
     conn = get_connection(db_backend["db_path"])
     try:
@@ -333,8 +354,8 @@ def test_callback_invited_via_env_var_provisions_user(client, db_backend, monkey
 def test_callback_then_me_round_trips(client, db_backend, monkeypatch, invited_email, valid_state):
     """End-to-end: callback sets cookie → next /me call sees it."""
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
-    handoff = issue_handoff_jwt_for_test(email=invited_email, name="Alice")
-    cb = client.get(f"/api/auth/callback?silver_oauth={handoff}&state={valid_state}")
+    handoff = issue_handoff_jwt_for_test(email=invited_email, name="Alice", nonce=valid_state)
+    cb = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert cb.status_code in (302, 307)
     me = client.get("/api/auth/me")
     assert me.status_code == 200, me.text
@@ -346,20 +367,18 @@ def test_callback_email_normalized_lowercase(client, db_backend, monkeypatch, va
     entry stored lowercase."""
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     monkeypatch.setenv("GMS_ALLOWED_EMAILS", "mixedcase@example.com")
-    handoff = issue_handoff_jwt_for_test(email="MixedCase@Example.com")
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state={valid_state}")
+    handoff = issue_handoff_jwt_for_test(email="MixedCase@Example.com", nonce=valid_state)
+    r = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert r.status_code in (302, 307)
 
 
 def test_callback_email_with_whitespace_normalizes(client, db_backend, monkeypatch, valid_state):
     """Belt-and-suspenders: a handoff carrying ' alice@example.com '
-    should not bypass an 'alice@example.com' allowlist entry. Pre-fix,
-    is_email_allowed stripped but _upsert_user did not, so the row
-    would store a leading-space email."""
+    should not bypass an 'alice@example.com' allowlist entry."""
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     monkeypatch.setenv("GMS_ALLOWED_EMAILS", "spaceuser@example.com")
-    handoff = issue_handoff_jwt_for_test(email=" SpaceUser@Example.com ")
-    r = client.get(f"/api/auth/callback?silver_oauth={handoff}&state={valid_state}")
+    handoff = issue_handoff_jwt_for_test(email=" SpaceUser@Example.com ", nonce=valid_state)
+    r = client.get(f"/api/auth/callback?silver_oauth={handoff}")
     assert r.status_code in (302, 307)
     conn = get_connection(db_backend["db_path"])
     try:
@@ -377,8 +396,9 @@ def test_logout_clears_cookie(client, monkeypatch):
     r = client.post("/api/auth/logout")
     assert r.status_code == 200
     cookie_header = r.headers.get("set-cookie", "")
-    assert "gms_session=" in cookie_header
+    assert f"{SESSION_COOKIE}=" in cookie_header
     assert ("Max-Age=0" in cookie_header) or ("expires" in cookie_header.lower())
+    assert "Secure" in cookie_header
 
 
 # ─── allowlist helper ───────────────────────────────────────────────────
@@ -409,7 +429,7 @@ def test_allowlist_union(db_backend, monkeypatch):
 def test_short_session_secret_rejected(client, monkeypatch):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     monkeypatch.setenv("GMS_SESSION_SECRET", "x" * 31)
-    client.cookies.set("gms_session", "anything")
+    client.cookies.set(SESSION_COOKIE, "anything")
     r = client.get("/api/auth/me")
     assert r.status_code == 500
     assert "32" in r.json()["detail"]
@@ -418,7 +438,7 @@ def test_short_session_secret_rejected(client, monkeypatch):
 def test_short_handoff_secret_rejected(client, monkeypatch, valid_state):
     monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
     monkeypatch.setenv("BROKER_HANDOFF_SECRET", "x" * 31)
-    r = client.get(f"/api/auth/callback?silver_oauth=anything&state={valid_state}")
+    r = client.get("/api/auth/callback?silver_oauth=anything")
     assert r.status_code == 500
     assert "32" in r.json()["detail"]
 
@@ -558,3 +578,86 @@ def test_malformed_forwarded_owner_ids_are_refused(user_id):
 
     with pytest.raises(AuthError, match="well-formed owner id"):
         _checked_user_id(user_id)
+
+
+# ── Step 6.3 hardening tests ─────────────────────────────────────────────────
+
+
+def test_identity_broker_env_vars_precedence(client, monkeypatch):
+    monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
+    monkeypatch.setenv("GMS_IDENTITY_BROKER_URL", "https://identity.override.example")
+    monkeypatch.setenv("GMS_IDENTITY_HANDOFF_SECRET", "z" * 40)
+    r = client.get("/api/auth/login?return_url=%2Finbox")
+    assert r.status_code in (302, 307)
+    assert r.headers["location"].startswith("https://identity.override.example/identity/start?")
+    nonce = parse_qs(urlsplit(r.headers["location"]).query)["nonce"][0]
+    handoff = issue_handoff_jwt_for_test(email="alice@example.com", nonce=nonce)
+    assert verify_handoff_jwt(handoff, expected_nonce=nonce) is not None
+
+
+def test_verify_handoff_jwt_strict_claims_skew_and_jti_replay(app, monkeypatch):
+    now = int(time.time())
+    # +5s forward clock skew is allowed (exp - iat == 60)
+    skewed = issue_handoff_jwt_for_test(email="alice@example.com", iat=now + 5, ttl_seconds=60, nonce="n-skew", jti="jti-skew-ok")
+    assert verify_handoff_jwt(skewed, expected_nonce="n-skew") is not None
+    # Replay of same jti is rejected atomically
+    assert verify_handoff_jwt(skewed, expected_nonce="n-skew") is None
+
+    # >10s forward skew rejected
+    future = issue_handoff_jwt_for_test(email="alice@example.com", iat=now + 20, ttl_seconds=60, nonce="n-fut", jti="jti-fut")
+    assert verify_handoff_jwt(future, expected_nonce="n-fut") is None
+
+    # TTL > 60 rejected
+    long_ttl = issue_handoff_jwt_for_test(email="alice@example.com", ttl_seconds=120, nonce="n-long", jti="jti-long")
+    assert verify_handoff_jwt(long_ttl, expected_nonce="n-long") is None
+
+    # Wrong iss / aud / email_verified rejected
+    assert verify_handoff_jwt(issue_handoff_jwt_for_test(email="alice@example.com", iss="https://evil.example")) is None
+    assert verify_handoff_jwt(issue_handoff_jwt_for_test(email="alice@example.com", aud="other-app")) is None
+    assert verify_handoff_jwt(issue_handoff_jwt_for_test(email="alice@example.com", email_verified="true")) is None
+
+    # Missing required claim rejected
+    raw = jwt.encode({"email": "alice@example.com", "iat": now, "exp": now + 60}, _TEST_HANDOFF_SECRET, algorithm="HS256")
+    assert verify_handoff_jwt(raw) is None
+
+
+def test_connect_gmail_fails_closed_503(client, db_backend, monkeypatch, invited_email):
+    monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
+    user = routes._upsert_user(db_backend["db_path"], email=invited_email, name="Alice", picture=None)
+    _sign_in(client, user_id=user["id"], email=invited_email)
+    r = client.get("/api/auth/connect-gmail")
+    assert r.status_code == 503
+
+
+def test_callback_binds_google_sub_and_rejects_conflict(client, db_backend, monkeypatch, invited_email):
+    monkeypatch.setenv("GMAIL_MULTI_TENANT", "1")
+    monkeypatch.setenv("GMS_ALLOWED_EMAILS", "bob@example.com")
+    # Pre-existing legacy row with NULL google_sub gets bound on first callback
+    legacy = routes._upsert_user(db_backend["db_path"], email=invited_email, name="Alice", picture=None)
+    login1 = client.get("/api/auth/login")
+    n1 = parse_qs(urlsplit(login1.headers["location"]).query)["nonce"][0]
+    h1 = issue_handoff_jwt_for_test(email=invited_email, sub="google-sub-1", nonce=n1)
+    assert client.get(f"/api/auth/callback?silver_oauth={h1}").status_code in (302, 307)
+    conn = get_connection(db_backend["db_path"])
+    try:
+        row = conn.execute("SELECT id, google_sub FROM users WHERE email = %s", (invited_email,)).fetchone()
+    finally:
+        conn.close()
+    assert row["id"] == legacy["id"]
+    assert row["google_sub"] == "google-sub-1"
+
+    # Different Google subject for same email -> 403 Account identity mismatch
+    login2 = client.get("/api/auth/login")
+    n2 = parse_qs(urlsplit(login2.headers["location"]).query)["nonce"][0]
+    h2 = issue_handoff_jwt_for_test(email=invited_email, sub="google-sub-2", nonce=n2)
+    r2 = client.get(f"/api/auth/callback?silver_oauth={h2}")
+    assert r2.status_code == 403
+    assert r2.json()["detail"] == "Account identity mismatch"
+
+    # Same Google subject for different email -> 403 Account identity mismatch (UNIQUE violation)
+    login3 = client.get("/api/auth/login")
+    n3 = parse_qs(urlsplit(login3.headers["location"]).query)["nonce"][0]
+    h3 = issue_handoff_jwt_for_test(email="bob@example.com", sub="google-sub-1", nonce=n3)
+    r3 = client.get(f"/api/auth/callback?silver_oauth={h3}")
+    assert r3.status_code == 403
+    assert r3.json()["detail"] == "Account identity mismatch"

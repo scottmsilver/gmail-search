@@ -1,47 +1,46 @@
-"""Session-cookie auth via the silver-oauth broker.
+"""Session-cookie auth via the silver-oauth identity broker.
 
-Pivoted from a NextAuth-issued-Bearer-JWT model after realizing the
-silver-oauth broker pattern (see ../silver-oauth/docs/consumer-integration.md)
-already solves the per-app-Google-OAuth-client problem we were
-re-inventing. The broker holds the only Google OAuth client for the
-whole homelab and hands us a short-lived signed JWT proving the user's
-email; we exchange that for our own session cookie and we're done.
-
-Sign-in flow (mirrors cchost):
+Sign-in flow:
   1. Frontend hits /api/auth/login?return_url=/whatever
-  2. We 302 to the broker's /start endpoint with our /api/auth/callback
-     as the broker's `return_url` and `scope=openid,profile`.
-  3. Broker runs Google OAuth, then 302s to our callback with
-     `?silver_oauth=<jwt>` (HMAC-signed handoff, 60-second TTL).
-  4. We verify the JWT with `BROKER_HANDOFF_SECRET`, check the email
-     against the allowlist, upsert the `users` row, set our own session
-     cookie, 302 to the original return_url.
+  2. We 302 to the identity broker's `/identity/start` endpoint with our
+     `/api/auth/callback` as `return_url`, `app=gmail-search`, and a
+     browser-bound `nonce` (also stored in `__Host-gms_oauth_state`).
+  3. Broker runs Google OAuth (`openid email`), then 302s to our callback
+     with `?silver_oauth=<jwt>` (HMAC-signed handoff, 60-second TTL).
+  4. We verify the JWT with `GMS_IDENTITY_HANDOFF_SECRET` (fallback
+     `BROKER_HANDOFF_SECRET`), enforce strict claims + nonce + `jti`
+     replay protection, check the email allowlist, upsert/bind `users`
+     including `google_sub`, set `__Host-gms_session`, and 302 to the
+     saved `return_url`.
   5. Subsequent requests carry the cookie; `require_user` validates it.
 
 The whole surface is gated on `GMAIL_MULTI_TENANT == "1"`. Off (the
 Phase 0 default), `require_user` is a no-op and every endpoint behaves
 like the legacy single-pool path.
 
-Env (all required when the flag is on):
-  SILVER_OAUTH_BROKER_URL     base URL of the broker, no trailing slash
-  BROKER_HANDOFF_SECRET       HMAC key shared with the broker (>=32 bytes)
-  GMS_SESSION_SECRET          HMAC key for our session cookie  (>=32 bytes)
-                               (separate from BROKER_HANDOFF_SECRET so
-                                leaking one doesn't grant the other)
+Env (when the flag is on):
+  GMS_IDENTITY_BROKER_URL     base URL of the identity broker (fallback SILVER_OAUTH_BROKER_URL)
+  GMS_IDENTITY_HANDOFF_SECRET HMAC key shared with the broker (>=32 bytes,
+                              fallback BROKER_HANDOFF_SECRET)
+  GMS_SESSION_SECRET          HMAC key for our session cookie (>=32 bytes)
   GMS_ALLOWED_EMAILS          comma-separated email allowlist (union'd
-                               with the `invited_emails` DB table)
+                              with the `invited_emails` DB table)
   GMS_SESSION_TTL_DAYS        cookie lifetime in days (default 30)
 """
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import re
+import secrets
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlencode
 
 import jwt
 from fastapi import HTTPException, Request, Response, status
@@ -50,7 +49,8 @@ from gmail_search.auth import public as public_auth
 
 logger = logging.getLogger(__name__)
 
-SESSION_COOKIE = "gms_session"
+SESSION_COOKIE = "__Host-gms_session"
+IDENTITY_APP = "gmail-search"
 
 # Service-token header constants used by `require_user_id` to recognise
 # trusted internal callers (the MCP server passing X-User-Id +
@@ -66,6 +66,20 @@ HANDOFF_QUERY_PARAM = "silver_oauth"
 # alg=none / RS256-as-HS256 confusion attacks.
 _ALGORITHM = "HS256"
 _MIN_SECRET_BYTES = 32
+_HANDOFF_REQUIRED_CLAIMS = (
+    "iss",
+    "aud",
+    "sub",
+    "email",
+    "email_verified",
+    "iat",
+    "exp",
+    "nonce",
+    "jti",
+)
+_MAX_REPLAY_ENTRIES = 4096
+_handoff_lock = threading.Lock()
+_handoff_replays: dict[str, float] = {}
 
 
 class AuthError(HTTPException):
@@ -117,14 +131,31 @@ def _session_secret() -> str:
 
 
 def _handoff_secret() -> str:
-    return _require_secret("BROKER_HANDOFF_SECRET")
+    if os.environ.get("GMS_IDENTITY_HANDOFF_SECRET"):
+        return _require_secret("GMS_IDENTITY_HANDOFF_SECRET")
+    if os.environ.get("BROKER_HANDOFF_SECRET"):
+        return _require_secret("BROKER_HANDOFF_SECRET")
+    raise AuthError("GMS_IDENTITY_HANDOFF_SECRET is not configured on the server", status_code=500)
+
+
+def identity_broker_url() -> str:
+    raw = os.environ.get("GMS_IDENTITY_BROKER_URL") or os.environ.get("SILVER_OAUTH_BROKER_URL")
+    if not raw:
+        raise AuthError("GMS_IDENTITY_BROKER_URL is not configured", status_code=500)
+    return raw.rstrip("/")
 
 
 def broker_url() -> str:
-    raw = os.environ.get("SILVER_OAUTH_BROKER_URL")
+    raw = os.environ.get("SILVER_OAUTH_BROKER_URL") or os.environ.get("GMS_IDENTITY_BROKER_URL")
     if not raw:
         raise AuthError("SILVER_OAUTH_BROKER_URL is not configured", status_code=500)
     return raw.rstrip("/")
+
+
+def identity_start_url(*, return_url: str, nonce: str, app: str = IDENTITY_APP) -> str:
+    """Build the identity broker initiation URL for sign-in."""
+    params = urlencode({"app": app, "return_url": return_url, "nonce": nonce})
+    return f"{identity_broker_url()}/identity/start?{params}"
 
 
 def _session_ttl_seconds() -> int:
@@ -229,18 +260,100 @@ def _verify_session_cookie(token: str) -> Optional[dict]:
         return None
 
 
-def verify_handoff_jwt(token: str) -> Optional[dict]:
-    """Verify the broker's handoff JWT. Short-TTL (~60s) HS256 token
-    proving the holder went through Google OAuth and the broker says
-    this email is theirs. Returning None lets the caller 401 without
-    leaking which check failed (sig vs expiry vs missing claim)."""
-    if public_auth.public_enabled():
-        return None  # Public handoffs must consume a browser-bound nonce.
+def _validate_handoff_claims(
+    payload: dict,
+    *,
+    expected_iss: str,
+    expected_nonce: Optional[str],
+) -> Optional[float]:
+    if any(
+        type(payload[k]) is not str or not payload[k] or len(payload[k]) > 2048
+        for k in ("iss", "aud", "sub", "email", "nonce", "jti")
+    ):
+        return None
+    if type(payload["iat"]) is not int or type(payload["exp"]) is not int:
+        return None
+    if payload["iss"] != expected_iss or payload["email_verified"] is not True:
+        return None
+    now = time.time()
+    if not (payload["iat"] <= now + 10 and now < payload["exp"] and 0 < payload["exp"] - payload["iat"] <= 60):
+        return None
+    if expected_nonce is not None:
+        if not isinstance(expected_nonce, str) or not expected_nonce:
+            return None
+        if not hmac.compare_digest(payload["nonce"], expected_nonce):
+            return None
+    return now
+
+
+def _claim_handoff_jti(
+    jti: str,
+    exp: int,
+    now: float,
+    *,
+    replays: dict[str, float],
+    lock: threading.Lock,
+) -> bool:
+    with lock:
+        for key in [k for k, expiry in replays.items() if expiry <= now]:
+            del replays[key]
+        if jti in replays or len(replays) >= _MAX_REPLAY_ENTRIES:
+            return False
+        replays[jti] = float(exp)
+        return True
+
+
+def verify_strict_handoff_jwt(
+    token: str,
+    *,
+    secret: str,
+    expected_iss: str,
+    expected_aud: str,
+    required_claims: tuple[str, ...] = _HANDOFF_REQUIRED_CLAIMS,
+    expected_nonce: Optional[str] = None,
+    replays: dict[str, float],
+    lock: threading.Lock,
+) -> Optional[dict]:
+    """Decode and strictly verify an identity-broker handoff JWT."""
     try:
-        return jwt.decode(token, _handoff_secret(), algorithms=[_ALGORITHM])
+        payload = jwt.decode(
+            token,
+            secret,
+            algorithms=[_ALGORITHM],
+            issuer=expected_iss,
+            audience=expected_aud,
+            options={
+                "require": list(required_claims),
+                "strict_aud": True,
+                "verify_iat": False,
+            },
+        )
     except jwt.PyJWTError as exc:
         logger.warning("handoff JWT verification failed: %s", exc)
         return None
+    now = _validate_handoff_claims(payload, expected_iss=expected_iss, expected_nonce=expected_nonce)
+    if now is None or not _claim_handoff_jti(
+        payload["jti"], payload["exp"], now, replays=replays, lock=lock
+    ):
+        return None
+    return payload
+
+
+def verify_handoff_jwt(token: str, *, expected_nonce: Optional[str] = None) -> Optional[dict]:
+    """Verify the broker's handoff JWT strictly: pinned HS256, full claim set,
+    issuer/audience pinning, bounded 10s forward skew, optional constant-time
+    nonce binding, and atomic single-use `jti` replay rejection."""
+    if public_auth.public_enabled():
+        return None  # Public handoffs must consume a browser-bound nonce.
+    return verify_strict_handoff_jwt(
+        token,
+        secret=_handoff_secret(),
+        expected_iss=identity_broker_url(),
+        expected_aud=IDENTITY_APP,
+        expected_nonce=expected_nonce,
+        replays=_handoff_replays,
+        lock=_handoff_lock,
+    )
 
 
 # ─── cookie I/O on Response objects ──────────────────────────────────────
@@ -255,32 +368,31 @@ def set_session_cookie(
     name: Optional[str] = None,
     picture: Optional[str] = None,
 ) -> None:
-    """`secure=True` only when the request came in over HTTPS — local
-    dev on http://localhost:3000 needs `secure=False` or the browser
-    drops the cookie."""
-    is_https = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    """Issue the `__Host-gms_session` cookie (always Secure, HttpOnly, Path=/).
+    Revokes any prior public-mode session on re-login."""
+    if public_auth.public_enabled():
+        prior = request.cookies.get(SESSION_COOKIE)
+        if prior:
+            public_auth.revoke_session(prior)
     response.set_cookie(
-        public_auth.SESSION_COOKIE if public_auth.public_enabled() else SESSION_COOKIE,
+        SESSION_COOKIE,
         make_session_cookie(user_id=user_id, email=email, name=name, picture=picture),
         max_age=_session_ttl_seconds(),
         httponly=True,
-        secure=public_auth.public_enabled() or is_https,
+        secure=True,
         samesite="lax",
         path="/",
     )
 
 
 def clear_session_cookie(response: Response) -> None:
-    if public_auth.public_enabled():
-        response.delete_cookie(
-            public_auth.SESSION_COOKIE,
-            path="/",
-            secure=True,
-            httponly=True,
-            samesite="lax",
-        )
-    else:
-        response.delete_cookie(SESSION_COOKIE, path="/")
+    response.delete_cookie(
+        SESSION_COOKIE,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="lax",
+    )
 
 
 # ─── user lookup / dependency ────────────────────────────────────────────
@@ -313,7 +425,7 @@ def require_user(request: Request) -> Optional[User]:
     if not is_multi_tenant_enabled():
         return None
 
-    cookie = request.cookies.get(public_auth.SESSION_COOKIE if public_auth.public_enabled() else SESSION_COOKIE)
+    cookie = request.cookies.get(SESSION_COOKIE)
     if not cookie:
         raise AuthError("not signed in")
     payload = _verify_session_cookie(cookie)
@@ -450,12 +562,35 @@ def require_admin(request: Request) -> "User":
     return user
 
 
-def issue_handoff_jwt_for_test(*, email: str, name: Optional[str] = None, ttl_seconds: int = 60) -> str:
+def issue_handoff_jwt_for_test(
+    *,
+    email: str,
+    name: Optional[str] = None,
+    ttl_seconds: int = 60,
+    sub: Optional[str] = None,
+    nonce: Optional[str] = None,
+    jti: Optional[str] = None,
+    iss: Optional[str] = None,
+    aud: str = IDENTITY_APP,
+    email_verified: object = True,
+    iat: Optional[int] = None,
+) -> str:
     """Issue a handoff JWT compatible with `verify_handoff_jwt`. Tests
     use this to drive the /api/auth/callback flow without spinning up
     the actual broker."""
     now = int(time.time())
-    payload: dict[str, object] = {"email": email, "iat": now, "exp": now + ttl_seconds}
+    issued_at = now if iat is None else iat
+    payload: dict[str, object] = {
+        "iss": iss if iss is not None else identity_broker_url(),
+        "aud": aud,
+        "sub": sub if sub is not None else f"sub:{normalize_email(email)}",
+        "email": email,
+        "email_verified": email_verified,
+        "iat": issued_at,
+        "exp": issued_at + ttl_seconds,
+        "nonce": nonce if nonce is not None else secrets.token_urlsafe(32),
+        "jti": jti if jti is not None else secrets.token_urlsafe(24),
+    }
     if name:
         payload["name"] = name
     return jwt.encode(payload, _handoff_secret(), algorithm=_ALGORITHM)

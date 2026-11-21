@@ -113,21 +113,27 @@ def test_signed_broker_handoff_is_bound_to_app_owner_generation_and_state(lifecy
     broker = 'https://gmail-broker.example.test'
     secret = 'h' * 48
     def handoff(state, **extra):
-        return jwt.encode(dict(iss=broker, aud='gmail-search:gmail-consent', sub='google-alice',
+        claims = dict(iss=broker, aud='gmail-search:gmail-consent', sub='google-alice',
             email=account.email, email_verified=True, owner_id=account.owner_id,
-            invitation_generation=account.generation, credential_generation=pending.credential_generation, nonce=state, iat=1000, exp=1060, jti='unique-result', **extra), secret, algorithm='HS256')
+            invitation_generation=account.generation, credential_generation=pending.credential_generation, nonce=state, iat=1000, exp=1060, jti='unique-result')
+        claims.update(extra)
+        return jwt.encode(claims, secret, algorithm='HS256')
     pending = consent.begin(session)
     grant = consent.consume_broker_handoff(pending.secret, session=session, token=handoff(pending.secret),
                                           broker_origin=broker, signing_secret=secret)
     assert grant.owner_id == account.owner_id
     for field, value in [('owner_id', 'foreign-owner'), ('invitation_generation', 999), ('credential_generation', 999), ('aud', 'wezterm-web'),
-                         ('sub', 'other-google'), ('iss', 'https://evil.test'), ('exp', 999)]:
+                         ('sub', 'other-google'), ('iss', 'https://evil.test'), ('exp', 999), ('iat', 1011)]:
         pending = consent.begin(session)
         claims = jwt.decode(handoff(pending.secret), options={'verify_signature': False})
         claims[field] = value
         with pytest.raises(IdentityDenied):
             consent.consume_broker_handoff(pending.secret, session=session,
                 token=jwt.encode(claims, secret, algorithm='HS256'), broker_origin=broker, signing_secret=secret)
+    pending = consent.begin(session)
+    skewed = handoff(pending.secret, iat=1005, exp=1065)
+    assert consent.consume_broker_handoff(pending.secret, session=session, token=skewed,
+                                          broker_origin=broker, signing_secret=secret).owner_id == account.owner_id
 
 
 def test_disconnect_reconnect_advances_credentials_without_logging_out(lifecycle):

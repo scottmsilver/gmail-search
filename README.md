@@ -82,17 +82,23 @@ Start a Postgres with `pg_search` available and point the project at it with the
 
 ### 3. Credentials (silver-oauth broker)
 
-Google OAuth is broker-only. The broker owns the Google OAuth client and each user's refresh token; Gmail Search fetches a fresh access token from it per sync and stores nothing locally.
+Google OAuth is broker-only. The broker owns the Google OAuth client and each user's refresh token; Gmail Search fetches a fresh access token per sync via `POST /v1/gmail/token` and stores nothing locally.
 
 ```bash
+export GMS_INVITED_CONFIG="/path/to/invited-runtime.json"   # preferred for invited deployments (reads identities.sqlite; defaults to ~/.config/gmail-search/invited-runtime.json when GMS_V1_* are unset)
+# Or non-invited v1 binding env vars (uses users.google_sub when owner/subject env vars are omitted):
 export SILVER_OAUTH_BROKER_URL="https://<your-broker>"
 export SILVER_OAUTH_BEARER="<broker bearer for this deployment>"
+export GMS_V1_OWNER_ID="<owner_id>"
+export GMS_V1_GOOGLE_SUBJECT="<google_sub>"
+export GMS_V1_INVITATION_GENERATION="1"
+export GMS_V1_CREDENTIAL_GENERATION="1"
 export GMS_BOOTSTRAP_EMAIL="you@gmail.com"      # which mailbox the daemons sync
 ```
 
-Each user connects their Gmail once from the web UI (Settings → Connect Gmail, which hits `/api/auth/connect-gmail`). Daemons then resolve credentials by email: `--email you@gmail.com` on any command, or `GMS_BOOTSTRAP_EMAIL` as the default.
+Daemons resolve credentials by email (`--email you@gmail.com` on any command, or `GMS_BOOTSTRAP_EMAIL` as the default). Gmail linking uses the v1 consent flow (`invited_routes.py`); the legacy `/api/auth/connect-gmail` route on the older auth router fails closed (`503`).
 
-For a multi-user deployment also set `GMAIL_MULTI_TENANT=1`, `BROKER_HANDOFF_SECRET`, `GMS_SESSION_SECRET` (both ≥32 bytes), and `GMS_ALLOWED_EMAILS`, then `gmail-search invite someone@gmail.com` before they sign in.
+For a multi-user deployment, set `GMAIL_MULTI_TENANT=1`, `GMS_IDENTITY_BROKER_URL`, `GMS_IDENTITY_HANDOFF_SECRET` (with `SILVER_OAUTH_BROKER_URL` / `BROKER_HANDOFF_SECRET` fallbacks in non-public mode), `GMS_SESSION_SECRET` (≥32 bytes), and `GMS_ALLOWED_EMAILS`, then `gmail-search invite someone@gmail.com` before they sign in. Sign-in uses `/identity/start`, `__Host-gms_session` / `__Host-gms_oauth_state` (`Secure; HttpOnly; SameSite=Lax; Path=/`) cookies, strict handoff claim + `jti` replay verification, and `users.google_sub` binding.
 
 ### 4. Model access
 
@@ -182,7 +188,7 @@ The transport runs **stateless** (a fresh MCP transport per request). This is de
 ### Auth & exposure
 
 - **Local / trusted client** — a bearer token (`GMAIL_MCP_ADMIN_TOKEN`) gates the endpoint. The server refuses to start on a public bind with an auto-generated token unless you set `GMAIL_MCP_ALLOW_INSECURE=1`.
-- **Remote (claude.ai / Claude Desktop)** — turn on OAuth 2.1 with `GMAIL_MCP_OAUTH_ENABLED=1` and `GMAIL_MCP_PUBLIC_URL=https://<your-host>`. `/authorize` is gated behind a broker-mediated Google login and an **owner-email allow-list** (`GMAIL_MCP_OAUTH_OWNER_EMAIL`), so only you can complete the flow. The MCP endpoint is the *only* surface meant to be public; the web app and FastAPI server stay localhost-only. The reference deployment fronts it with a [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) tunnel.
+- **Remote (claude.ai / Claude Desktop)** — turn on OAuth 2.1 with `GMAIL_MCP_OAUTH_ENABLED=1` and `GMAIL_MCP_PUBLIC_URL=https://<your-host>`. `/authorize` is gated behind the identity broker's `/identity/start` Google login (`GMAIL_MCP_IDENTITY_BROKER_URL` / `GMS_IDENTITY_BROKER_URL` / `SILVER_OAUTH_BROKER_URL`, `GMAIL_MCP_IDENTITY_APP` defaulting to `gmail-mcp`, `GMAIL_MCP_IDENTITY_HANDOFF_SECRET` / `GMS_IDENTITY_HANDOFF_SECRET` / `BROKER_HANDOFF_SECRET`), binds browsers with the `__Host-gms_mcp_oauth` (`HttpOnly; Secure; SameSite=Lax; Path=/`) cookie, enforces strict handoff claims + `jti` replay checks + an **owner-email allow-list** (`GMAIL_MCP_OAUTH_OWNER_EMAIL`), and restricts DCR `redirect_uris` to HTTPS URLs on `GMAIL_MCP_ALLOWED_REDIRECT_HOSTS` (default `claude.ai,claude.com`; loopback HTTP allowed only with `GMAIL_MCP_ALLOW_LOOPBACK_REDIRECT=1`). The MCP endpoint is the *only* surface meant to be public; the web app and FastAPI server stay localhost-only. The reference deployment fronts it with a [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/) tunnel.
 - **Token persistence** — set `GMAIL_MCP_OAUTH_PERSIST=1` to store OAuth clients/codes/tokens in Postgres (`mcp_oauth_state`) instead of process memory, so restarting the server doesn't invalidate claude.ai's tokens and force a re-auth. Token and code rows are keyed by SHA-256 with the secret blanked — the DB never holds replayable bearer material. Fail-closed: with the flag on, an unreachable DB stops startup rather than silently degrading to memory.
 
 ### Point a client at it
@@ -310,7 +316,7 @@ src/gmail_search/
   reap.py           — Stale-job reaper
 
   gmail/
-    auth.py         — Broker-issued credentials (gmail.readonly + drive.readonly), credential health
+    auth.py         — Broker-issued credentials (`POST /v1/gmail/token`; gmail.readonly + drive.readonly), credential health
     client.py       — Batch download, rate-limit retry, incremental sync,
                        ingest_attachment (every listed part gets a row + fetch_status)
     parser.py       — Gmail API → Message + attachments (RFC 5322 sender parser)
@@ -323,8 +329,8 @@ src/gmail_search/
     crawl_profile.py — Per-host crawl profiles
     invite_guard.py — LLM gate: no link crawling on actionable invitations
   auth/
-    session.py      — Broker sign-in, session cookie, GMAIL_MULTI_TENANT gate
-    routes.py       — /api/auth/* (login, callback, me, logout, connect-gmail)
+    session.py      — Identity-broker sign-in (`/identity/start`), `__Host-gms_session` cookie, strict JWT + `jti` verification, GMAIL_MULTI_TENANT gate
+    routes.py       — /api/auth/* (login, callback, me, logout, gmail-status; `google_sub` binding)
     write_user.py   — resolve_write_user_id: which tenant a daemon writes as
   deploy/           — The deployer (scripts/deploy.sh; see Deploying): the invited
                        service and the owner track; plan, package, qualify,
@@ -489,7 +495,7 @@ download:
   max_messages: 50000
 ```
 
-Connection strings and secrets are environment variables, not config: `DB_DSN` (Postgres), `GMS_SCHEMA_PROFILE` (which mailbox shape this process expects — `text-key-v1` by default, which is the live shape; a database that disagrees is refused at connect, and `GMS_SKIP_SCHEMA_PROFILE_CHECK=1` exempts bootstrap paths), the broker trio (`SILVER_OAUTH_BROKER_URL`, `SILVER_OAUTH_BEARER`, `GMS_BOOTSTRAP_EMAIL`), `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `LLM_BACKEND`, `GMS_SESSION_TTL_DAYS` (browser session lifetime, default 30, renewed on each request so it measures inactivity rather than time since sign-in; sessions live in the API process, so a restart still signs everyone out), `GMS_FULL_RUNTIME_EMAILS` (public deployment only: owners cleared for the unrestricted agent runtimes; empty by default and must be a subset of `GMS_PUBLIC_ALLOWED_EMAILS`, so it grants capability and never admission), and the multi-tenant and MCP knobs described in their sections. The systemd units read them from `~/.config/gmail-search/multi-tenant.env`.
+Connection strings and secrets are environment variables, not config: `DB_DSN` (Postgres), `GMS_SCHEMA_PROFILE` (which mailbox shape this process expects — `text-key-v1` by default, which is the live shape; a database that disagrees is refused at connect, and `GMS_SKIP_SCHEMA_PROFILE_CHECK=1` exempts bootstrap paths), the broker configuration (`GMS_INVITED_CONFIG` or `SILVER_OAUTH_BROKER_URL`, `SILVER_OAUTH_BEARER`, `GMS_V1_OWNER_ID`, `GMS_V1_GOOGLE_SUBJECT`, `GMS_V1_INVITATION_GENERATION`, `GMS_V1_CREDENTIAL_GENERATION`, `GMS_BOOTSTRAP_EMAIL`), identity-broker env vars (`GMS_IDENTITY_BROKER_URL`, `GMS_IDENTITY_HANDOFF_SECRET`), `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `LLM_BACKEND`, `GMS_SESSION_TTL_DAYS` (browser session lifetime, default 30, renewed on each request so it measures inactivity rather than time since sign-in; sessions live in the API process, so a restart still signs everyone out), `GMS_FULL_RUNTIME_EMAILS` (public deployment only: owners cleared for the unrestricted agent runtimes; empty by default and must be a subset of `GMS_PUBLIC_ALLOWED_EMAILS`, so it grants capability and never admission), and the multi-tenant and MCP knobs described in their sections. The systemd units read them from `~/.config/gmail-search/multi-tenant.env`.
 
 ### Key settings
 

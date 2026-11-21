@@ -4,13 +4,32 @@ Instantiate only in the trusted app controller. Never pass its bearer or returne
 access tokens to browsers/agents. An injectable httpx client permits offline tests.
 """
 from urllib.parse import parse_qs, urlsplit
-import re
 import json
+import math
+import re
 
 import httpx
 
 from .identity_store import CredentialCleanup
 from .gmail_consent import ConsentState
+
+
+def _validate_token_payload(result: dict) -> dict:
+    token = result.get('access_token')
+    expires_in = result.get('expires_in')
+    scope = result.get('scope')
+    if (
+        not isinstance(token, str)
+        or not token
+        or any(ord(c) < 33 or ord(c) > 126 for c in token)
+        or isinstance(expires_in, bool)
+        or not isinstance(expires_in, (int, float))
+        or not math.isfinite(expires_in)
+        or expires_in <= 0
+        or not isinstance(scope, str)
+    ):
+        raise BrokerUnavailable()
+    return result
 
 
 class BrokerUnavailable(RuntimeError):
@@ -83,6 +102,38 @@ class BoundGmailBroker:
             or result['url'] != self.origin + '/v1/gmail/start?ticket=' + query['ticket'][0]):
             raise BrokerUnavailable()
         return result['url']
+
+    def fetch_token(
+        self,
+        *,
+        owner_id: str,
+        subject: str,
+        invitation_generation: int,
+        credential_generation: int,
+    ) -> dict:
+        if (
+            not isinstance(owner_id, str)
+            or not owner_id
+            or not isinstance(subject, str)
+            or not subject
+            or isinstance(invitation_generation, bool)
+            or not isinstance(invitation_generation, int)
+            or invitation_generation < 1
+            or isinstance(credential_generation, bool)
+            or not isinstance(credential_generation, int)
+            or credential_generation < 1
+        ):
+            raise BrokerUnavailable()
+        result = self._post(
+            '/v1/gmail/token',
+            dict(
+                owner_id=owner_id,
+                subject=subject,
+                invitation_generation=invitation_generation,
+                credential_generation=credential_generation,
+            ),
+        )
+        return _validate_token_payload(result)
 
     def disconnect(self, cleanup: CredentialCleanup):
         result = self._post('/v1/gmail/disconnect', dict(owner_id=cleanup.owner_id, subject=cleanup.google_subject,

@@ -34,7 +34,7 @@ def public_env(monkeypatch):
 def client(monkeypatch):
     app = FastAPI()
     routes.register_auth_routes(app, Path("/unused"))
-    monkeypatch.setattr(routes, "_existing_public_user", lambda db, email: {"id": "owner", "email": email})
+    monkeypatch.setattr(routes, "_existing_public_user", lambda db, email, google_sub=None: {"id": "owner", "email": email})
     monkeypatch.setattr(routes, "_upsert_user", lambda *a, **kw: {"id": "owner", "email": kw["email"]})
     monkeypatch.setattr(
         session,
@@ -127,14 +127,14 @@ def test_missing_claim_rejected(public_env, monkeypatch, claim):
         ("nonce", "wrong"),
         ("jti", ""),
         # Stable ids: time-based values in the id differ between xdist workers.
-        pytest.param("exp", int(time.time()) + 3600, id="exp-too-far-ahead"),
-        pytest.param("iat", int(time.time()) + 20, id="iat-in-future"),
+        pytest.param("exp", lambda: int(time.time()) + 3600, id="exp-too-far-ahead"),
+        pytest.param("iat", lambda: int(time.time()) + 20, id="iat-in-future"),
     ],
 )
 def test_invalid_claim_rejected(public_env, monkeypatch, claim, value):
     c = client(monkeypatch)
     payload = claims(begin(c))
-    payload[claim] = value
+    payload[claim] = value() if callable(value) else value
     assert callback(c, payload).status_code == 401
 
 
@@ -255,3 +255,74 @@ def test_public_session_expires_server_side(public_env, monkeypatch):
     assert public.read_session(token) == {"uid": "owner"}
     monkeypatch.setattr(public.time, "time", lambda: now + public.SESSION_TTL + 1)
     assert public.read_session(token) is None
+
+
+def test_public_allows_bounded_forward_iat_skew(public_env, monkeypatch):
+    c = client(monkeypatch)
+    now = int(time.time())
+    payload = claims(begin(c))
+    payload["iat"] = now + 5
+    payload["exp"] = now + 65
+    response = callback(c, payload)
+    assert response.status_code in (302, 307)
+
+
+def test_public_relogin_revokes_prior_session(public_env, monkeypatch):
+    c = client(monkeypatch)
+    first = callback(c, claims(begin(c)))
+    assert first.status_code in (302, 307)
+    old_cookie = c.cookies.get("__Host-gms_session")
+    second = callback(c, claims(begin(c)))
+    assert second.status_code in (302, 307)
+    new_cookie = c.cookies.get("__Host-gms_session")
+    assert new_cookie != old_cookie
+    c.cookies.set("__Host-gms_session", old_cookie)
+    assert c.get("/api/auth/me").status_code == 401
+
+
+def test_existing_public_user_binds_and_enforces_google_sub(monkeypatch):
+    from fastapi import HTTPException
+    from psycopg import IntegrityError
+    import gmail_search.store.db as db_mod
+
+    state = {"id": "u_owner", "email": "owner@example.com", "name": "Owner", "google_sub": None}
+    events = []
+
+    class _FakeConn:
+        def execute(self, sql, params=()):
+            events.append((sql, params))
+            if "SELECT id, email, name, google_sub" in sql:
+                row = dict(state) if params == ("owner@example.com",) and state["id"] else None
+                return type("R", (), {"fetchone": lambda self: row})()
+            if "SET google_sub =" in sql:
+                if params[0] == "duplicate-sub":
+                    raise IntegrityError("duplicate key value violates unique constraint")
+                state["google_sub"] = params[0]
+            return type("R", (), {"fetchone": lambda self: None})()
+
+        def commit(self):
+            events.append(("COMMIT", ()))
+
+        def rollback(self):
+            events.append(("ROLLBACK", ()))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(db_mod, "get_connection", lambda _p: _FakeConn())
+    user = routes._existing_public_user(Path("/unused"), "owner@example.com", "sub-owner-1")
+    assert user["id"] == "u_owner"
+    assert state["google_sub"] == "sub-owner-1"
+
+    assert routes._existing_public_user(Path("/unused"), "owner@example.com", "sub-owner-1")["id"] == "u_owner"
+
+    with pytest.raises(HTTPException) as exc:
+        routes._existing_public_user(Path("/unused"), "owner@example.com", "sub-other")
+    assert exc.value.status_code == 403
+    assert exc.value.detail == "Account identity mismatch"
+
+    state["google_sub"] = None
+    with pytest.raises(HTTPException) as exc_dup:
+        routes._existing_public_user(Path("/unused"), "owner@example.com", "duplicate-sub")
+    assert exc_dup.value.status_code == 403
+    assert exc_dup.value.detail == "Account identity mismatch"

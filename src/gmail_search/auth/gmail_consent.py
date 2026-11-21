@@ -143,7 +143,7 @@ class GmailConsent:
             if type(claims["iat"]) is not int or type(claims["exp"]) is not int or type(claims["invitation_generation"]) is not int or type(claims["credential_generation"]) is not int:
                 raise IdentityDenied()
             now = self.identities.clock()
-            if not (claims["iat"] <= now < claims["exp"] and 0 < claims["exp"] - claims["iat"] <= 60):
+            if not (claims["iat"] <= now + 10 and now < claims["exp"] and 0 < claims["exp"] - claims["iat"] <= 60):
                 raise IdentityDenied()
             if not isinstance(state, str) or not hmac.compare_digest(claims["nonce"], state):
                 raise IdentityDenied()
