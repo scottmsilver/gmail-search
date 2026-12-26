@@ -15,16 +15,15 @@ def _binding(owner_id):
     return 'gmail-search analytical reader v1 owner=' + owner_id
 
 
-def _preflight(conn, owner_id, role):
-    if not conn.execute('SELECT 1 FROM public.users WHERE id=%s', (owner_id,)).fetchone():
-        raise ValueError('Owner must already exist')
+def existing_login(conn, role, binding):
+    """Whether `role` exists; refuses one that is not ours or holds more than a plain login."""
     current = conn.execute(
         "SELECT oid, rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls, shobj_description(oid, 'pg_authid') FROM pg_roles WHERE rolname=%s",
         (role,),
     ).fetchone()
     if current:
-        if current[-1] != _binding(owner_id):
-            raise ValueError('Existing reader owner binding does not match')
+        if current[-1] != binding:
+            raise ValueError('Existing reader binding does not match')
         if any(current[1:6]):
             raise ValueError('Existing reader has privileged attributes')
         oid = current[0]
@@ -32,6 +31,13 @@ def _preflight(conn, owner_id, role):
             raise ValueError('Reader cannot have role memberships or members')
         if conn.execute("SELECT 1 FROM pg_shdepend WHERE refclassid='pg_authid'::regclass AND refobjid=%s AND deptype='o'", (oid,)).fetchone():
             raise ValueError('Reader cannot own database objects')
+    return bool(current)
+
+
+def _preflight(conn, owner_id, role):
+    if not conn.execute('SELECT 1 FROM public.users WHERE id=%s', (owner_id,)).fetchone():
+        raise ValueError('Owner must already exist')
+    exists = existing_login(conn, role, _binding(owner_id))
     for table, columns in ANALYTICAL_SCHEMA.items():
         relation = conn.execute("SELECT oid, relkind, relrowsecurity FROM pg_class WHERE oid=to_regclass(%s)", ('public.' + table,)).fetchone()
         if not relation or relation[1] not in ('r', 'p') or not relation[2]:
@@ -39,15 +45,16 @@ def _preflight(conn, owner_id, role):
         actual = dict(conn.execute("SELECT a.attname, t.typname FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid JOIN pg_namespace n ON n.oid=t.typnamespace WHERE a.attrelid=%s AND a.attnum>0 AND NOT a.attisdropped AND n.nspname='pg_catalog'", (relation[0],)).fetchall())
         if 'user_id' not in columns or any(actual.get(column) != kind for column, kind in columns.items()):
             raise ValueError('Analytical column/type mismatch: ' + table)
-    return bool(current)
+    return exists
 
 
-def verify_reader_access(conn, role):
+def verify_reader_access(conn, role, granted=ANALYTICAL_SCHEMA):
+    """Refuse any effective privilege beyond SELECT on `granted` ({table: columns})."""
     if conn.execute("SELECT 1 FROM pg_class WHERE CASE WHEN relkind='S' THEN has_sequence_privilege(%s,oid,'SELECT,USAGE,UPDATE') ELSE false END", (role,)).fetchone():
         raise ValueError('Unexpected effective sequence grant')
     if conn.execute("SELECT has_database_privilege(%s,current_database(),'CREATE') OR has_database_privilege(%s,current_database(),'TEMP')", (role, role)).fetchone()[0]:
         raise ValueError('Reader inherits database CREATE/TEMP; administrator must review PUBLIC grants')
-    if conn.execute("SELECT 1 FROM pg_namespace WHERE nspname NOT LIKE 'pg_%%' AND has_schema_privilege(%s,oid,'CREATE')", (role,)).fetchone():
+    if conn.execute("SELECT 1 FROM pg_namespace WHERE nspname NOT LIKE 'pg\\_%%' AND has_schema_privilege(%s,oid,'CREATE')", (role,)).fetchone():
         raise ValueError('Reader inherits schema CREATE grant')
     if conn.execute("SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog','information_schema') AND has_function_privilege(%s,p.oid,'EXECUTE')", (role,)).fetchone():
         raise ValueError('Reader can execute a SECURITY DEFINER function')
@@ -57,19 +64,33 @@ def verify_reader_access(conn, role):
         JOIN pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
         CROSS JOIN (VALUES ('SELECT'),('INSERT'),('UPDATE'),('REFERENCES')) p(priv)
         WHERE c.relkind IN ('r','p','v','m','f')
-        AND n.nspname NOT LIKE 'pg_%%' AND n.nspname <> 'information_schema'
+        AND n.nspname NOT LIKE 'pg\\_%%' AND n.nspname <> 'information_schema'
         AND has_column_privilege(%s,c.oid,a.attnum,p.priv)
     """, (role,)):
-        analytical = schema == 'public' and column in ANALYTICAL_SCHEMA.get(table, {})
+        expected = schema == 'public' and column in granted.get(table, ())
         # Extension catalogues are PUBLIC-readable in this image; see EXTENSION_METADATA.
         extension = (schema, table) in EXTENSION_METADATA
-        if not (privilege == 'SELECT' and (analytical or extension)):
+        if not (privilege == 'SELECT' and (expected or extension)):
             raise ValueError('Unexpected effective column grant: ' + schema + '.' + table + '.' + column)
     if conn.execute("""SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-        WHERE n.nspname NOT LIKE 'pg_%%' AND n.nspname <> 'information_schema'
+        WHERE n.nspname NOT LIKE 'pg\\_%%' AND n.nspname <> 'information_schema'
         AND c.relkind IN ('r','p','v','m','f')
         AND has_table_privilege(%s,c.oid,'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER')""", (role,)).fetchone():
         raise ValueError('Unexpected effective write grant')
+
+
+def harden_login(conn, identifier):
+    """Attributes, resource limits and connect rights every read-only login gets."""
+    conn.execute(sql.SQL('ALTER ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 4').format(identifier))
+    for setting, value in (
+        ('search_path', 'pg_catalog'), ('statement_timeout', '10s'),
+        ('lock_timeout', '1s'), ('idle_in_transaction_session_timeout', '10s'),
+        ('work_mem', '4MB'), ('temp_file_limit', '64MB'),
+        ('default_transaction_read_only', 'on'), ('max_parallel_workers_per_gather', '0'),
+    ):
+        conn.execute(sql.SQL('ALTER ROLE {} SET {} = {}').format(identifier, sql.Identifier(setting), sql.Literal(value)))
+    conn.execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO {}').format(sql.Identifier(conn.info.dbname), identifier))
+    conn.execute(sql.SQL('GRANT USAGE ON SCHEMA public TO {}').format(identifier))
 
 
 def provision_reader(conn, owner_id: str, password: str) -> str:
@@ -85,16 +106,7 @@ def provision_reader(conn, owner_id: str, password: str) -> str:
         if not exists:
             conn.execute(sql.SQL('CREATE ROLE {} NOLOGIN').format(identifier))
             conn.execute(sql.SQL('COMMENT ON ROLE {} IS {}').format(identifier, sql.Literal(_binding(owner_id))))
-        conn.execute(sql.SQL('ALTER ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 4').format(identifier))
-        for setting, value in (
-            ('search_path', 'pg_catalog'), ('statement_timeout', '10s'),
-            ('lock_timeout', '1s'), ('idle_in_transaction_session_timeout', '10s'),
-            ('work_mem', '4MB'), ('temp_file_limit', '64MB'),
-            ('default_transaction_read_only', 'on'), ('max_parallel_workers_per_gather', '0'),
-        ):
-            conn.execute(sql.SQL('ALTER ROLE {} SET {} = {}').format(identifier, sql.Identifier(setting), sql.Literal(value)))
-        conn.execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO {}').format(sql.Identifier(conn.info.dbname), identifier))
-        conn.execute(sql.SQL('GRANT USAGE ON SCHEMA public TO {}').format(identifier))
+        harden_login(conn, identifier)
         for table, columns in ANALYTICAL_SCHEMA.items():
             qualified = sql.Identifier('public', table)
             for kind in ('PERMISSIVE', 'RESTRICTIVE'):

@@ -17,6 +17,10 @@ const formatBytes = (n: number): string => {
   return `${(n / 1024).toFixed(1)} KiB`;
 };
 
+// What a job card offers: start/stop, status only (the public site has no
+// controls), or nothing until the backend has said which.
+type JobControls = "full" | "status" | "unknown";
+
 // Shared card for frontfill + backfill — both have the same shape
 // (start/stop + one numeric input). Rendering in one place keeps their
 // affordances identical.
@@ -39,6 +43,7 @@ const JobControlCard = ({
   inputValue,
   onInputChange,
   alwaysShowInput = false,
+  controls,
 }: {
   title: string;
   description: string;
@@ -62,6 +67,7 @@ const JobControlCard = ({
   inputValue: number;
   onInputChange: (v: number) => void;
   alwaysShowInput?: boolean;
+  controls: JobControls;
 }) => (
   <Card>
     <CardHeader className="flex-row items-start justify-between gap-4 space-y-0 pb-4">
@@ -75,7 +81,9 @@ const JobControlCard = ({
         </CardDescription>
         {extra && <div className="text-xs text-muted-foreground">{extra}</div>}
       </div>
-      {running ? (
+      {controls === "unknown" ? null : controls === "status" ? (
+        <span className="text-xs text-muted-foreground">{running ? "Running" : "Not running"}</span>
+      ) : running ? (
         <Button variant="outline" size="sm" disabled={stopping} onClick={onStop}>
           {stopping ? "Stopping…" : "Stop"}
         </Button>
@@ -85,7 +93,7 @@ const JobControlCard = ({
         </Button>
       )}
     </CardHeader>
-    {(alwaysShowInput || !running) && (
+    {controls === "full" && (alwaysShowInput || !running) && (
       <CardContent className="pt-0">
         <div className="flex items-center gap-3">
           <Label htmlFor={inputId} className="whitespace-nowrap text-xs text-muted-foreground">
@@ -349,6 +357,7 @@ export const SettingsView = () => {
   const recent = data?.recent ?? [];
   const running = data?.running ?? [];
   const disk = data?.disk;
+  const controls: JobControls = !data ? "unknown" : data.read_only ? "status" : "full";
   const frontfillRunning = data?.frontfill?.running ?? false;
   const frontfillPid = data?.frontfill?.pid ?? null;
   const backfillRunning = data?.backfill?.running ?? false;
@@ -413,6 +422,7 @@ export const SettingsView = () => {
         pid={frontfillPid}
         starting={busy === "frontfill"}
         stopping={busy === "frontfill-stop"}
+        controls={controls}
         onStart={() => void kickoff("frontfill")}
         onStop={() => void kickoff("frontfill-stop")}
         inputId="frontfill-interval"
@@ -439,6 +449,7 @@ export const SettingsView = () => {
         pid={backfillPid}
         starting={busy === "backfill"}
         stopping={busy === "backfill-stop"}
+        controls={controls}
         onStart={() => void kickoff("backfill")}
         onStop={() => void kickoff("backfill-stop")}
         inputId="backfill-min-free"
@@ -460,6 +471,7 @@ export const SettingsView = () => {
         pid={summarizePid}
         starting={busy === "summarize"}
         stopping={busy === "summarize-stop"}
+        controls={controls}
         onStart={() => void kickoff("summarize")}
         onStop={() => void kickoff("summarize-stop")}
         inputId="summarize-concurrency"

@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse
 
 from .auth.conversation_routes import create_conversation_router
 from .auth.invited_routes import create_invited_auth_router
+from .auth.job_routes import create_job_router
 from .auth.mail_routes import create_mail_router
 from .auth.public import validate_public_auth_config
 from .auth.result_routes import create_result_router
@@ -44,7 +45,7 @@ class InvitedBoundary:
 
 
 def create_invited_app(*, identities, consent, broker, provision_account, runs, conversations, artifacts, mail=None,
-                       startup_prepared=False, runtimes=None, model_choices=None):
+                       startup_prepared=False, runtimes=None, model_choices=None, jobs=None):
     """Assemble browser routes using a single trusted identity/registry.
 
     Only the owning launcher may set startup_prepared, after recovery and Gmail
@@ -74,6 +75,8 @@ def create_invited_app(*, identities, consent, broker, provision_account, runs, 
     app.include_router(auth)
     if mail is not None:
         app.include_router(create_mail_router(identities, mail))
+    if jobs is not None:
+        app.include_router(create_job_router(identities, jobs))
     app.include_router(create_conversation_router(identities, conversations, origin=config.origin))
     app.include_router(create_run_router(identities, runs, origin=config.origin, claim_conversation=conversations.claim,
                                          runtimes=runtimes,model_choices=model_choices))

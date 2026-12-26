@@ -47,6 +47,7 @@ from .gateway.provider import AnthropicRunService, ProviderProfile, _finish
 from .gateway.effort_router import EffortRouter
 from .gateway.escalation import LADDER_MODELS, RunEscalation
 from .gateway.jev import jev_config_from_env
+from .gateway.job_status_reader import JobStatusCredential, JobStatusReader
 from .gateway.judge_http import RunJudgeService
 from .gateway.gemini import ARGON_MODEL as GEMINI_ARGON_MODEL, MODEL as GEMINI_MODEL, GeminiProfile, GeminiRunService
 from .gateway.gemini_http import GeminiHTTPTransport
@@ -476,6 +477,19 @@ def _generation_services(caps,settings,stack,manifest,*,catalog=()):
     return provider,None,None,escalation
 
 
+def job_status_from_env(disk_path):
+    """The settings page's job status, or None. It is a convenience: a missing or
+    bad login must not keep the mailbox service from starting."""
+    dsn=os.environ.get('GMS_JOB_STATUS_DSN','')
+    if not dsn:
+        return None
+    try:
+        return JobStatusReader(JobStatusCredential(dsn),disk_path=disk_path)
+    except ValueError as error:
+        logger.warning('job status disabled: %s',error)
+        return None
+
+
 @asynccontextmanager
 async def open_runtime(config):
     """Acquire the complete runtime and release it after both listeners drain."""
@@ -604,6 +618,6 @@ async def open_runtime(config):
             provision_account=provision_account,runs=runs,conversations=conversations,
             artifacts=artifacts,mail=BrowserMail(gateway,attachment_reader=attachment_reader,
                 attachment_source=source),startup_prepared=True,runtimes=envelope_for.runtimes,
-            model_choices=envelope_for.model_choices)
+            model_choices=envelope_for.model_choices,jobs=job_status_from_env(config.attachment_root))
         gate.require_ready()
         yield Runtime(browser_app,gateway_app,runs,conversations,envelope_for.runtimes,envelope_for.model_choices)

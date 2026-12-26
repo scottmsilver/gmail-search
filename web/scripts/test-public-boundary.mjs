@@ -33,6 +33,9 @@ test('public boundary defaults deny, exact origin/host and internal headers; pri
  // else here still defaults to denied.
  for(const path of ['/api/admin/users','/api/jobs/frontfill','/api/log/abc','/api/auth/whoami','/api/agent/analyze','/api/unknown']) assert.equal(publicRequestDenied(request(path)).status,404);
  assert.equal(publicRequestDenied(request('/api/chat','GET')).status,404);
+ assert.equal(publicRequestDenied(request('/api/jobs/running')),null);
+ assert.equal(publicRequestDenied(request('/api/jobs/running','POST')).status,404);
+ for(const job of ['frontfill','backfill','summarize']) for(const path of [`/api/jobs/${job}`,`/api/jobs/${job}/stop`]) assert.equal(publicRequestDenied(request(path,'POST')).status,404);
  assert.equal(publicRequestDenied(request('/api/search','GET',{host:'evil.test'})).status,403);
  assert.equal(publicRequestDenied(request('/api/search','GET',{origin:'https://evil.test'})).status,403);
  for (const header of ['x-middleware-subrequest','x-user-id','authorization']) assert.equal(publicRequestDenied(request('/api/search','GET',{[header]:'spoofed'})).status,403);

@@ -10,6 +10,7 @@ from fastapi import Body, Depends, FastAPI, Query  # noqa: F401  (Body used in P
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from gmail_search.auth import require_user_id
+from gmail_search.job_status import DAEMON_JOB_IDS, daemon_status, enrich_with_eta, pid_cmdline_matches, user_job_id
 from gmail_search.search.engine import SearchEngine
 from gmail_search.store.cost import check_budget, get_total_spend
 from gmail_search.store.db import _pg_dsn, get_connection
@@ -2789,27 +2790,13 @@ def create_app(
     # continues to bump `updated_at` either via `.update(...)` during
     # work or `.heartbeat()` when idle. A row is considered running iff
     # `status='running'` AND `updated_at` is newer than
-    # `_DAEMON_STALE_SECONDS`.
+    # `job_status.DAEMON_STALE_SECONDS`.
     #
     # The `auth` flow still uses a pid file (`auth.pid`) because it's a
     # one-shot, not a daemon — it never writes job_progress.
-    _DAEMON_STALE_SECONDS = 90
-
-    # Map API-surface key → `job_progress.job_id` *prefix*. The actual
-    # row key in multi-tenant mode is "{prefix}:{user_id}" so each user
-    # gets their own job_progress row + log file, and concurrent runs
-    # across users don't collide. Keeps the UI contract ("frontfill/
-    # backfill/summarize") while the DB uses the CLI's subcommand names
-    # ("watch/update/summarize") under per-user keys.
-    _DAEMON_JOB_IDS = {
-        "frontfill": "watch",
-        "backfill": "update",
-        "summarize": "summarize",
-        "reindex": "reindex",
-    }
-
-    def _user_job_id(job_key: str, user_id: str) -> str:
-        return f"{_DAEMON_JOB_IDS[job_key]}:{user_id}"
+    #
+    # The liveness and ETA views, and the UI key -> job_id mapping, live in
+    # `gmail_search.job_status`; the public backend shares them.
 
     def _user_email(user_id: str) -> str | None:
         """Look up a user's email by user_id. Used to thread --email
@@ -2822,64 +2809,10 @@ def create_app(
         return row["email"] if row else None
 
     def _daemon_status(job_id: str) -> dict:
-        """Read the latest `job_progress` row for `job_id` and derive
-        a daemon-liveness view. A daemon is considered running iff the
-        row's status is `running` AND `updated_at` is fresher than the
-        stale threshold. Returns:
-          {running, pid, age_seconds, stage, detail}
-        Missing row → {running: False, pid: None, age_seconds: None, ...}.
-        """
-        from datetime import datetime, timezone
-
+        """Liveness view of the latest `job_progress` row for `job_id`."""
         from gmail_search.store.db import JobProgress
 
-        row = JobProgress.get(db_path, job_id)
-        if not row:
-            return {
-                "running": False,
-                "pid": None,
-                "age_seconds": None,
-                "stage": "",
-                "detail": "",
-            }
-        try:
-            updated = datetime.fromisoformat(row["updated_at"])
-            if updated.tzinfo is None:
-                updated = updated.replace(tzinfo=timezone.utc)
-            age = (datetime.now(timezone.utc) - updated).total_seconds()
-        except (ValueError, TypeError):
-            age = None
-        pid = row.get("pid")
-        fresh = row.get("status") == "running" and (age is not None and age < _DAEMON_STALE_SECONDS)
-        # A fresh heartbeat alone under-reports liveness: the backfill's
-        # URL-crawl phase can wait up to 300s per blocked link, so its
-        # heartbeat goes stale while the process is very much alive. Treat
-        # it as running if the heartbeat is fresh OR the recorded PID is
-        # still the live daemon (matched by cmdline) — else the UI shows a
-        # busy daemon as "down". ("supervisor" row → "supervise" argv.)
-        needle = "supervise" if job_id == "supervisor" else job_id.split(":", 1)[0]
-        running = fresh or (row.get("status") == "running" and _pid_cmdline_matches(pid, needle))
-        return {
-            "running": bool(running),
-            "pid": int(pid) if pid else None,
-            "age_seconds": round(age, 1) if age is not None else None,
-            "stage": row.get("stage") or "",
-            "detail": row.get("detail") or "",
-        }
-
-    def _pid_cmdline_matches(pid: int | None, *needles: str) -> bool:
-        """True iff /proc/<pid> exists, isn't a zombie, and its cmdline
-        contains every needle. Guards os.kill against PID reuse / stale
-        job_progress rows that point at a PID since recycled by an
-        unrelated process running as this same user."""
-        if not pid:
-            return False
-        try:
-            with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
-                cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "replace")
-        except (FileNotFoundError, ProcessLookupError, ValueError, PermissionError):
-            return False
-        return bool(cmdline) and all(n in cmdline for n in needles)
+        return daemon_status(JobProgress.get(db_path, job_id), job_id)
 
     def _pid_file_status(pid_path: Path) -> dict:
         """Is the process at pid_path alive AND not a zombie?
@@ -2978,7 +2911,7 @@ def create_app(
                 content={"ok": False, "error": f"no user row for {user_id}"},
             )
 
-        job_id = _user_job_id(job_key, user_id)
+        job_id = user_job_id(job_key, user_id)
         status = _daemon_status(job_id)
         if status["running"]:
             return JSONResponse(
@@ -3004,15 +2937,15 @@ def create_app(
 
         from fastapi.responses import JSONResponse
 
-        job_id = _user_job_id(job_key, user_id)
+        job_id = user_job_id(job_key, user_id)
         status = _daemon_status(job_id)
         if not status["running"] or not status["pid"]:
             return JSONResponse(status_code=404, content={"ok": False, "error": "not running"})
         # PID-reuse guard: confirm this exact PID is really this user's
         # daemon (subcommand + their email) before signalling it.
-        subcommand = _DAEMON_JOB_IDS[job_key]
+        subcommand = DAEMON_JOB_IDS[job_key]
         email = _user_email(user_id) or ""
-        if not _pid_cmdline_matches(status["pid"], subcommand, email):
+        if not pid_cmdline_matches(status["pid"], subcommand, email):
             return JSONResponse(
                 status_code=409,
                 content={"ok": False, "error": "recorded pid no longer matches this daemon"},
@@ -3022,35 +2955,6 @@ def create_app(
             return {"ok": True, "pid": status["pid"]}
         except (ProcessLookupError, PermissionError):
             return {"ok": True, "detail": "process was already gone"}
-
-    def _enrich_with_eta(job: dict) -> dict:
-        """Add `rate_per_sec` + `eta_seconds` fields to a running job
-        row when enough signal exists to compute them. Works off the
-        `start_completed` baseline we record at job start, so the rate
-        is meaningful from the very first poll.
-        """
-        from datetime import datetime, timezone
-
-        if job["status"] != "running" or job["total"] <= 0:
-            return job
-        baseline = job.get("start_completed") or 0
-        delta = job["completed"] - baseline
-        if delta <= 0:
-            return job
-        try:
-            started = datetime.fromisoformat(job["started_at"])
-            elapsed = (datetime.now(timezone.utc) - started).total_seconds()
-        except (ValueError, TypeError):
-            return job
-        if elapsed < 5:  # too little signal early on
-            return job
-        rate = delta / elapsed
-        remaining = max(0, job["total"] - job["completed"])
-        return {
-            **job,
-            "rate_per_sec": round(rate, 3),
-            "eta_seconds": round(remaining / rate) if rate > 0 else None,
-        }
 
     @app.get("/api/jobs/running")
     def api_jobs_running(user_id: str = Depends(require_user_id)):
@@ -3077,7 +2981,7 @@ def create_app(
             return jid.endswith(suffix) or ":" not in jid
 
         scoped = [j for j in jobs if _belongs(j)]
-        enriched = [_enrich_with_eta(j) for j in scoped]
+        enriched = [enrich_with_eta(j) for j in scoped]
         running = [j for j in enriched if j["status"] == "running"]
         usage = _shutil.disk_usage(str(data_dir))
         return {
@@ -3088,9 +2992,9 @@ def create_app(
                 "used_bytes": usage.used,
                 "free_bytes": usage.free,
             },
-            "frontfill": _daemon_status(_user_job_id("frontfill", user_id)),
-            "backfill": _daemon_status(_user_job_id("backfill", user_id)),
-            "summarize": _daemon_status(_user_job_id("summarize", user_id)),
+            "frontfill": _daemon_status(user_job_id("frontfill", user_id)),
+            "backfill": _daemon_status(user_job_id("backfill", user_id)),
+            "summarize": _daemon_status(user_job_id("summarize", user_id)),
         }
 
     # Legacy single-pool OAuth status/re-auth endpoints (token.json) were
@@ -3237,10 +3141,10 @@ def create_app(
                     "last_login_at": r["last_login_at"].isoformat() if r["last_login_at"] else None,
                     "msg_count": int(r["msg_count"] or 0),
                     "emb_count": int(r["emb_count"] or 0),
-                    "frontfill": _daemon_status(_user_job_id("frontfill", uid)),
-                    "backfill": _daemon_status(_user_job_id("backfill", uid)),
-                    "summarize": _daemon_status(_user_job_id("summarize", uid)),
-                    "reindex": _daemon_status(_user_job_id("reindex", uid)),
+                    "frontfill": _daemon_status(user_job_id("frontfill", uid)),
+                    "backfill": _daemon_status(user_job_id("backfill", uid)),
+                    "summarize": _daemon_status(user_job_id("summarize", uid)),
+                    "reindex": _daemon_status(user_job_id("reindex", uid)),
                     "gmail": _user_gmail_status(r["email"]),
                     "credential_health": health_by_uid.get(uid),
                 }
@@ -3344,9 +3248,9 @@ def create_app(
         """Force-start a user's daemon. Equivalent to clicking
         Frontfill/Backfill/Summarize in their Settings — but admin
         can do it for any user. Returns 400 for unknown job_key."""
-        if job_key not in _DAEMON_JOB_IDS:
+        if job_key not in DAEMON_JOB_IDS:
             return JSONResponse(
-                {"ok": False, "error": f"job_key must be one of {sorted(_DAEMON_JOB_IDS)}"},
+                {"ok": False, "error": f"job_key must be one of {sorted(DAEMON_JOB_IDS)}"},
                 status_code=400,
             )
         log_filename = {
@@ -3374,9 +3278,9 @@ def create_app(
         job_key: str,
         _admin=Depends(require_admin),
     ):
-        if job_key not in _DAEMON_JOB_IDS:
+        if job_key not in DAEMON_JOB_IDS:
             return JSONResponse(
-                {"ok": False, "error": f"job_key must be one of {sorted(_DAEMON_JOB_IDS)}"},
+                {"ok": False, "error": f"job_key must be one of {sorted(DAEMON_JOB_IDS)}"},
                 status_code=400,
             )
         return _stop_daemon(job_key, user_id)
@@ -3409,7 +3313,7 @@ def create_app(
         pid = row.get("pid") if row else None
         # PID-reuse guard: only signal a PID whose cmdline is actually the
         # supervisor (a stale row could point at a recycled PID).
-        if not pid or not _pid_cmdline_matches(pid, "supervise"):
+        if not pid or not pid_cmdline_matches(pid, "supervise"):
             return JSONResponse({"ok": False, "error": "supervisor not running"}, status_code=404)
         try:
             _os.kill(int(pid), _signal.SIGTERM)

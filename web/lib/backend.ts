@@ -389,6 +389,8 @@ export type RunningJob = {
 };
 
 export type JobsRunningResponse = {
+  // Set by the public backend, which reports job status but has no job controls.
+  read_only?: boolean;
   running: RunningJob[];
   recent: RunningJob[];
   disk: { total_bytes: number; used_bytes: number; free_bytes: number };
