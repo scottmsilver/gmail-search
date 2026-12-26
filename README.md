@@ -417,7 +417,6 @@ web/                — Next.js 15 + assistant-ui + shadcn/ui app
                       preview drawer, JSON viewer, …
 
 deploy/
-  caddy/            — Reverse proxy config (gms.i.oursilverfamily.com)
   claudebox/        — Containerized Anthropic agent sandbox (deep mode)
   pi/               — Pi agent harness sandbox (deep mode, per-token)
   logrotate/        — copytruncate rotation for data/*.log + systemd timer
@@ -726,7 +725,6 @@ disposable test database in `~/.config/gmail-search/test.env` (copy `deploy/exam
 - **cloudflared** — tunnel that publicly exposes only the MCP endpoint (web + API stay localhost)
 - **Next.js 15 + assistant-ui + shadcn/ui** — web app
 - **Docker** — Analyst sandbox in deep mode
-- **Caddy** — reverse proxy for the deployed instance (`gms.i.oursilverfamily.com`)
 - **pymupdf, python-docx, openpyxl, python-pptx, xlrd, pillow-heif, icalendar** — attachment extraction
 
 ## Privacy

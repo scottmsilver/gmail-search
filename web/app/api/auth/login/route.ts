@@ -5,14 +5,11 @@ import { publicRoute } from "@/lib/publicBoundary";
 // cookie). We must NOT follow the redirect (default fetch behaviour
 // would do that), and we must relay both the Location header and the
 // Set-Cookie header verbatim so the browser:
-//   1. Sets the state cookie on this origin (localhost:3000 in dev,
-//      gms.i.oursilverfamily.com in prod).
+//   1. Sets the state cookie on this origin (localhost:3000 in dev).
 //   2. Navigates to the broker.
 //
 // Without this proxy, browser navigation to /api/auth/login on the
-// Next.js port (3000) would 404 in dev. In production behind Caddy
-// the routing already fans /api/* to FastAPI, but the proxy is
-// harmless there too.
+// Next.js port (3000) would 404 in dev.
 
 import { NextRequest, NextResponse } from "next/server";
 

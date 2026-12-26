@@ -91,8 +91,7 @@ _pending_nonces: dict[str, tuple[float, str]] = {}
 #
 # Defaults cover local dev. Production hosts must be added via the
 # `GMS_ALLOWED_HOSTS` env var (comma-separated, lowercase, host:port
-# matching exactly what the browser sees in the URL bar — e.g.
-# `gms.i.oursilverfamily.com`).
+# matching exactly what the browser sees in the URL bar).
 _DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset(
     {
         "localhost:3000",
