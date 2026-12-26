@@ -652,6 +652,101 @@ def _wrap_authorize_route(starlette_app) -> None:
         route._gms_cookie_wrapped = True
 
 
+# The SDK's /register handler answers 400 without logging why, and its error
+# text never names the redirect_uri it refused, so onboarding a new MCP client
+# (each has its own redirect host, scopes and grant types) is guesswork. These
+# helpers log the reason plus the non-secret client metadata that was refused.
+
+_REGISTRATION_LOG_FIELDS = (
+    "client_name",
+    "redirect_uris",
+    "grant_types",
+    "response_types",
+    "scope",
+    "token_endpoint_auth_method",
+)
+_MAX_LOGGED_REGISTRATION_BYTES = 16 * 1024
+_MAX_LOGGED_FIELD_CHARS = 1000
+
+
+def _append_bounded(buffer: bytearray, chunk: bytes) -> None:
+    room = _MAX_LOGGED_REGISTRATION_BYTES - len(buffer)
+    if room > 0:
+        buffer.extend(chunk[:room])
+
+
+def _parse_json_object(raw: bytes) -> dict:
+    import json
+
+    try:
+        parsed = json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _requested_client_metadata(request_body: bytes) -> dict:
+    """The allow-listed, length-capped fields of a registration request."""
+    body = _parse_json_object(request_body)
+    return {
+        field: repr(body[field])[:_MAX_LOGGED_FIELD_CHARS] for field in _REGISTRATION_LOG_FIELDS if field in body
+    }
+
+
+def _capture_was_truncated(*captured: bytes) -> bool:
+    return any(len(body) >= _MAX_LOGGED_REGISTRATION_BYTES for body in captured)
+
+
+def _log_registration_rejection(status: int, request_body: bytes, response_body: bytes) -> None:
+    """Best-effort: the response is already sent, so this must never raise."""
+    try:
+        error = _parse_json_object(response_body)
+        logger.warning(
+            "OAuth client registration rejected: status=%s error=%s description=%s requested=%s capture_truncated=%s",
+            status,
+            error.get("error"),
+            error.get("error_description"),
+            _requested_client_metadata(request_body),
+            _capture_was_truncated(request_body, response_body),
+        )
+    except Exception:  # noqa: BLE001 — diagnostics only
+        logger.warning("OAuth client registration rejected: status=%s (details unavailable)", status)
+
+
+def _wrap_register_route(starlette_app) -> None:
+    """Log why a `POST /register` was refused. Pass-through: the request and
+    the response are never altered."""
+    for route in starlette_app.routes:
+        if getattr(route, "path", None) != "/register" or getattr(route, "_gms_rejection_logged", False):
+            continue
+        inner_app = route.app
+
+        async def logged_register(scope, receive, send, _inner=inner_app):
+            request_body, response_body = bytearray(), bytearray()
+            status = 0
+
+            async def recording_receive():
+                message = await receive()
+                if message["type"] == "http.request":
+                    _append_bounded(request_body, message.get("body", b""))
+                return message
+
+            async def recording_send(message):
+                nonlocal status
+                if message["type"] == "http.response.start":
+                    status = message["status"]
+                elif message["type"] == "http.response.body":
+                    _append_bounded(response_body, message.get("body", b""))
+                await send(message)
+
+            await _inner(scope, recording_receive, recording_send)
+            if status >= 400:
+                _log_registration_rejection(status, bytes(request_body), bytes(response_body))
+
+        route.app = logged_register
+        route._gms_rejection_logged = True
+
+
 def _wrap_streamable_http_app(app) -> None:
     if getattr(app, "_gms_oauth_streamable_wrapped", False):
         return
@@ -660,6 +755,7 @@ def _wrap_streamable_http_app(app) -> None:
     def wrapped_streamable_http_app():
         starlette_app = orig_streamable()
         _wrap_authorize_route(starlette_app)
+        _wrap_register_route(starlette_app)
         return starlette_app
 
     app.streamable_http_app = wrapped_streamable_http_app

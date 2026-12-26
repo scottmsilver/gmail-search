@@ -155,6 +155,28 @@ def test_dynamic_client_registration(oauth_env, monkeypatch):
     assert "https://claude.ai/api/mcp/auth_callback" in body["redirect_uris"]
 
 
+def _registration_rejections(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if "registration rejected" in r.getMessage()]
+
+
+def test_rejected_registration_logs_reason_and_refused_redirect(oauth_env, monkeypatch, caplog):
+    client, _ = _client(monkeypatch)
+    with caplog.at_level("WARNING", logger=mcp_oauth.logger.name):
+        r = _register_client(client, redirect_uri="https://unlisted.example/cb")
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_redirect_uri"
+    (message,) = _registration_rejections(caplog)
+    assert "invalid_redirect_uri" in message
+    assert "https://unlisted.example/cb" in message
+
+
+def test_accepted_registration_logs_no_rejection(oauth_env, monkeypatch, caplog):
+    client, _ = _client(monkeypatch)
+    with caplog.at_level("WARNING", logger=mcp_oauth.logger.name):
+        assert _register_client(client).status_code in (200, 201)
+    assert _registration_rejections(caplog) == []
+
+
 # ── /authorize gates to the broker, issues no code ─────────────────
 
 

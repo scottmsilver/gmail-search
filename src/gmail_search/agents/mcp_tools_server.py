@@ -726,6 +726,21 @@ def _resolve_session_token_ctx(session_id: str, bound_sid: str) -> SessionContex
     return ctx
 
 
+_AUTO_SESSION_PREFIX = "auto-"
+
+
+def _transport_default_session_id() -> str:
+    """The session id for a transport-authenticated caller that sent none.
+
+    A remote MCP client (claude.ai, Gemini) has no session id to pass: the
+    tool descriptions tell it the id is bound from its credentials. One
+    stable id per owner keeps its calls grouped in the call log and bounds
+    `_TRANSPORT_SESSIONS`. Returns "" when no transport identity is set, so
+    the in-process orchestrator path still requires an explicit id."""
+    uid = _transport_user_id.get()
+    return f"{_AUTO_SESSION_PREFIX}{uid}" if uid else ""
+
+
 def _resolve_ctx(session_id: str) -> SessionContext:
     """Resolve the SessionContext a tool call should run against,
     preferring the transport identity when one is present.
@@ -739,7 +754,8 @@ def _resolve_ctx(session_id: str) -> SessionContext:
        where the extension cannot inject a `session_id` tool argument.
 
     1. **Transport identity set** (a verified per-owner /mcp token):
-       the token's `uid` is the effective user_id, FULL STOP. We return
+       the token's `uid` is the effective user_id, FULL STOP. An empty
+       `session_id` falls back to `_transport_default_session_id()`. We return
        a TRANSPORT-LOCAL SessionContext scoped to that uid — keyed by
        `(uid, session_id)` in `_TRANSPORT_SESSIONS`, NEVER by mutating or
        reading the user_id off a `_SESSIONS[session_id]` entry. This is
@@ -766,8 +782,7 @@ def _resolve_ctx(session_id: str) -> SessionContext:
         # empty is never set by the middleware but is treated the same).
         return _get_session(session_id)
 
-    _assert_session_id(session_id)
-    key = (transport_uid, session_id)
+    key = (transport_uid, session_id or _transport_default_session_id())
     ctx = _TRANSPORT_SESSIONS.get(key)
     if ctx is None:
         ctx = SessionContext(
@@ -793,8 +808,9 @@ def _effective_session_id(session_id: str) -> str:
     bucket) instead of the bound session. Falls back to the raw
     argument for the other two regimes (transport-uid and the
     in-process orchestrator), where no session token is presented and
-    the caller-supplied `session_id` is already correct."""
-    return _transport_session_id.get() or session_id
+    the caller-supplied `session_id` is already correct. A transport-uid
+    caller that supplied none gets `_transport_default_session_id()`."""
+    return _transport_session_id.get() or session_id or _transport_default_session_id()
 
 
 # ── Tool implementations (re-routes) ───────────────────────────────
@@ -1823,6 +1839,48 @@ def build_asgi_app(host: str | None = None, port: int | None = None):
     return _TransportAuthMiddleware(app.streamable_http_app())
 
 
+def _log_failed_tool_call(name: str, arguments: dict, exc: Exception) -> None:
+    """Log a tool call that never reached `_log_tool_call`: an unknown tool,
+    arguments the SDK's schema validation refused, or a tool that raised. The
+    SDK turns these into an `isError` result without logging anything, so the
+    client's bad request is otherwise invisible."""
+    import json as _json
+
+    try:
+        try:
+            argstr = _json.dumps(arguments, default=str)
+        except Exception:  # noqa: BLE001
+            argstr = str(arguments)
+        _, rpc_id = _transport_ids()
+        logger.warning(
+            "MCP CALL tool=%s rpc=%s args=%s -> FAILED: %s: %s",
+            name,
+            rpc_id,
+            argstr[:400],
+            type(exc).__name__,
+            str(exc)[:600],
+            extra={"event": "mcp_tool_call_failed", "tool": name, "rpc_id": rpc_id},
+        )
+    except Exception:  # noqa: BLE001 — never mask the tool's own exception
+        logger.warning("MCP CALL tool=%s -> FAILED (details unavailable)", name)
+
+
+def _failure_logging_fastmcp_class():
+    """FastMCP subclass whose `call_tool` logs a failed call before re-raising
+    it unchanged. Built lazily because the SDK import is deferred."""
+    from mcp.server.fastmcp import FastMCP
+
+    class FailureLoggingFastMCP(FastMCP):
+        async def call_tool(self, name, arguments):
+            try:
+                return await super().call_tool(name, arguments)
+            except Exception as exc:  # noqa: BLE001 — logged, then re-raised as-is
+                _log_failed_tool_call(name, arguments, exc)
+                raise
+
+    return FailureLoggingFastMCP
+
+
 def _make_fastmcp_app(host: str, port: int):
     """Construct the FastMCP instance and register the five tools.
     Split out so tests can build an app without binding a port.
@@ -1832,9 +1890,9 @@ def _make_fastmcp_app(host: str, port: int):
     Google-gated via the broker) so Claude can add it as a custom
     connector. Flag off → byte-for-byte the prior behavior. See mcp_oauth.
     """
-    from mcp.server.fastmcp import FastMCP
-
     from gmail_search.agents import mcp_oauth
+
+    FastMCP = _failure_logging_fastmcp_class()
 
     # STATELESS streamable-HTTP (2026-07-03 cross-wiring fix): claude.ai
     # reuses JSON-RPC id 1 for every request and pools one transport

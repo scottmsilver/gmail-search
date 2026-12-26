@@ -394,6 +394,31 @@ def test_transport_identity_auto_materializes_unregistered_session(monkeypatch):
     assert eph.user_id == "u_aaa"
 
 
+def test_transport_identity_binds_default_session_when_none_sent(monkeypatch):
+    """A remote client (claude.ai, Gemini) sends no session_id, as the tool
+    descriptions tell it to. The call must succeed, scoped to the token's
+    uid, under one per-owner default session — in the context store AND in
+    the call log."""
+    recorded = {}
+
+    async def fake_batch(searches, *, user_id=None):
+        return {"results": []}
+
+    monkeypatch.setattr(mts, "_search_emails_batch_impl", fake_batch)
+    monkeypatch.setattr(mts, "_record_call", lambda sid, *rest: recorded.setdefault("sid", sid))
+    monkeypatch.setenv("DB_DSN", "postgres://server-side")
+
+    tok = mts._transport_user_id.set("u_aaa")
+    try:
+        out = asyncio.run(mts._tool_search_emails_batch(searches=[{"query": "x"}]))
+    finally:
+        mts._transport_user_id.reset(tok)
+
+    assert out == {"results": []}
+    assert recorded["sid"] == "auto-u_aaa"
+    assert mts._TRANSPORT_SESSIONS[("u_aaa", "auto-u_aaa")].user_id == "u_aaa"
+
+
 def test_transport_identity_overrides_registered_session(monkeypatch):
     """Adversarial: a session_id pre-registered to user B must NOT let a
     token for user A read B's data. The transport identity overrides the

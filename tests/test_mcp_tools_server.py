@@ -131,6 +131,20 @@ def test_unregister_session_is_idempotent():
 # ── build_app surfaces the five tools ──────────────────────────────
 
 
+def test_rejected_tool_call_is_logged(monkeypatch, caplog):
+    """A call the SDK refuses before the tool body runs (here: `searches`
+    is not a list) must still leave a log line naming the tool and reason."""
+    monkeypatch.delenv("GMAIL_MCP_OAUTH_ENABLED", raising=False)
+    app = mts.build_app(host="127.0.0.1", port=0)
+    with caplog.at_level("WARNING", logger=mts.logger.name):
+        with pytest.raises(Exception):
+            asyncio.run(app.call_tool("search_emails_batch", {"searches": "not-a-list"}))
+    failures = [r.getMessage() for r in caplog.records if "-> FAILED" in r.getMessage()]
+    assert len(failures) == 1
+    assert "tool=search_emails_batch" in failures[0]
+    assert "not-a-list" in failures[0]
+
+
 def test_build_app_registers_all_tools():
     """Smoke test that the FastMCP app exposes exactly the tool names
     the spec requires."""
