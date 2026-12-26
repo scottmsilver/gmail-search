@@ -25,13 +25,36 @@ from test_gateway_partition_profiles import text_database as text_database, cred
 from test_text_owner_partitions import source as source, migration as migration
 
 
+def _rename_legacy_owner(conn,old,new):
+    """Give a seeded legacy owner a per-run id.
+
+    The legacy schema's user_id columns reference users(id) without ON UPDATE
+    CASCADE, so the rename runs with referential triggers off.
+    """
+    tables=[table for table, in conn.execute("SELECT table_name FROM information_schema.columns WHERE table_schema='public' AND column_name='user_id'")]
+    conn.execute("SET session_replication_role='replica'")
+    try:
+        conn.execute('UPDATE users SET id=%s WHERE id=%s',(new,old))
+        for table in tables:
+            conn.execute(sql.SQL('UPDATE {} SET user_id=%s WHERE user_id=%s').format(sql.Identifier(table)),(new,old))
+    finally:
+        conn.execute('RESET session_replication_role')
+
+
 @pytest.fixture
 def direct_text_database(source,migration):
-    migration.migrate_text_owner_partitions(source,owner_id="alice")
-    provision_owner_partitions(source,"bob",profile=TEXT)
-    source.execute("INSERT INTO messages(user_id,id,thread_id,subject,body_text,from_addr,to_addr,date) VALUES('bob','same','thread','foreignonly','foreignonly','sender','recipient','2026-09-15')")
-    source.execute("INSERT INTO attachments(user_id,id,message_id,filename,extracted_text,mime_type) VALUES('bob',1,'same','file','foreignonly','text/plain')")
-    source.execute("INSERT INTO propositions(user_id,id,message_id,text,model) VALUES('bob',1,'same','foreignonly','fixture')")
+    # Search roles are cluster-wide and named by a hash of the owner id, so a
+    # fixed owner id collides with every other run sharing the test cluster
+    # (issue #59). Per-run ids, as the other fixtures use.
+    suffix=secrets.token_hex(8)
+    alice,bob='alice_'+suffix,'bob_'+suffix
+    _rename_legacy_owner(source,'alice',alice)
+    _rename_legacy_owner(source,'bob',bob)
+    migration.migrate_text_owner_partitions(source,owner_id=alice)
+    provision_owner_partitions(source,bob,profile=TEXT)
+    source.execute("INSERT INTO messages(user_id,id,thread_id,subject,body_text,from_addr,to_addr,date) VALUES(%s,'same','thread','foreignonly','foreignonly','sender','recipient','2026-09-15')",(bob,))
+    source.execute("INSERT INTO attachments(user_id,id,message_id,filename,extracted_text,mime_type) VALUES(%s,1,'same','file','foreignonly','text/plain')",(bob,))
+    source.execute("INSERT INTO propositions(user_id,id,message_id,text,model) VALUES(%s,1,'same','foreignonly','fixture')",(bob,))
     source.execute(sql.SQL("REVOKE TEMP ON DATABASE {} FROM PUBLIC").format(sql.Identifier(source.info.dbname)))
     source.execute("REVOKE ALL ON ALL TABLES IN SCHEMA public,paradedb,pdb FROM PUBLIC")
     source.execute("REVOKE ALL ON ALL SEQUENCES IN SCHEMA public,paradedb,pdb FROM PUBLIC")
@@ -40,9 +63,9 @@ def direct_text_database(source,migration):
     for routine, in routines:
         source.execute(sql.SQL("REVOKE ALL ON ROUTINE {} FROM PUBLIC").format(sql.SQL(routine)))
     try:
-        yield SimpleNamespace(conn=source,dsn=make_conninfo(os.environ["GMS_TEST_PG_DSN"],dbname=source.info.dbname),owners=("alice","bob"))
+        yield SimpleNamespace(conn=source,dsn=make_conninfo(os.environ["GMS_TEST_PG_DSN"],dbname=source.info.dbname),owners=(alice,bob))
     finally:
-        for owner in ("alice","bob"):
+        for owner in (alice,bob):
             role=search_role(owner,profile=TEXT)
             if source.execute("SELECT 1 FROM pg_roles WHERE rolname=%s",(role,)).fetchone():
                 source.execute(sql.SQL("DROP OWNED BY {}").format(sql.Identifier(role)))
