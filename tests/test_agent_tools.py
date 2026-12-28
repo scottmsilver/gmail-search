@@ -72,7 +72,9 @@ async def test_search_emails_backfills_cite_ref(monkeypatch):
     )
     data = await search_emails("how much did we spend?")
     assert data["results"][0]["cite_ref"] == "abcdef0123456789"
+    assert data["results"][0]["gmail_url"] == "https://mail.google.com/mail/u/0/#all/abcdef0123456789"
     assert data["results"][1]["cite_ref"] == "preset"
+    assert data["results"][1]["gmail_url"] == "https://mail.google.com/mail/u/0/#all/1111111122222222"
 
 
 @pytest.mark.asyncio
@@ -85,6 +87,19 @@ async def test_query_emails_backfills_cite_ref(monkeypatch):
     )
     data = await query_emails(sender="alice@example.com")
     assert data["results"][0]["cite_ref"] == "aaabbbcccdddeeee"
+    assert data["results"][0]["gmail_url"] == "https://mail.google.com/mail/u/0/#all/aaabbbcccdddeeee"
+
+
+@pytest.mark.asyncio
+async def test_find_facts_attaches_gmail_url(monkeypatch):
+    from gmail_search.agents.tools import find_facts
+
+    _stub_httpx_async(
+        monkeypatch,
+        {"facts": [{"fact": "Plate ABC", "message_id": "m1", "thread_id": "t123"}]},
+    )
+    data = await find_facts("license plate")
+    assert data["facts"][0]["gmail_url"] == "https://mail.google.com/mail/u/0/#all/t123"
 
 
 @pytest.mark.asyncio
@@ -106,6 +121,7 @@ async def test_get_thread_clips_long_bodies(monkeypatch):
         },
     )
     data = await get_thread("t1")
+    assert data["gmail_url"] == "https://mail.google.com/mail/u/0/#all/t1"
     first = data["messages"][0]
     assert first.get("body_text_truncated") is True
     assert first["original_chars"] == len(long_body)

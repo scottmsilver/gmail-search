@@ -64,3 +64,34 @@ def test_reindex_and_update_call_same_rebuild_functions():
         f"update command is missing these rebuild functions that reindex calls: {missing}. "
         f"reindex calls: {reindex_calls}, update calls: {update_calls}"
     )
+
+
+def test_cli_search_prints_gmail_url(monkeypatch, tmp_path):
+    from gmail_search import cli as cli_mod
+    from gmail_search.search import engine as engine_mod
+    from gmail_search.search.ranking import SearchResult
+
+    class _FakeEngine:
+        def __init__(self, *a, **kw):
+            pass
+
+        def search(self, query, top_k=20):  # noqa: ARG002
+            return [
+                SearchResult(
+                    score=0.912,
+                    message_id="msg1",
+                    subject="Flight confirmation",
+                    from_addr="delta@example.com",
+                    date="2026-05-01",
+                    snippet="Your trip is confirmed.",
+                    match_type="body",
+                    thread_id="18f123456789abcd",
+                )
+            ]
+
+    monkeypatch.setattr(cli_mod, "init_db", lambda *a, **kw: None)
+    monkeypatch.setattr(engine_mod, "SearchEngine", _FakeEngine)
+    runner = CliRunner()
+    result = runner.invoke(main, ["search", "flight", "--data-dir", str(tmp_path)])
+    assert result.exit_code == 0
+    assert "https://mail.google.com/mail/u/0/#all/18f123456789abcd" in result.output

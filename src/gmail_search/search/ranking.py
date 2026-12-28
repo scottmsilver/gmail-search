@@ -143,6 +143,7 @@ class SearchResult:
     snippet: str
     match_type: str
     attachment_filename: str | None = None
+    thread_id: str = ""
 
 
 @dataclass

@@ -27,7 +27,16 @@ from typing import Any, Literal
 
 import httpx
 
+from gmail_search.gmail import gmail_thread_url
+
 logger = logging.getLogger(__name__)
+
+
+def _attach_gmail_url(row: dict) -> None:
+    """Populate `gmail_url` from `thread_id` when not already present."""
+    url = gmail_thread_url(row.get("thread_id"))
+    if url:
+        row.setdefault("gmail_url", url)
 
 
 # Match the caps the TS-side tools use so both sides' Writer sees
@@ -235,6 +244,7 @@ async def search_emails(
     # visually anyway, so there's no benefit to truncating here.
     for row in data.get("results", []):
         row.setdefault("cite_ref", row.get("thread_id") or "")
+        _attach_gmail_url(row)
     return data
 
 
@@ -273,7 +283,10 @@ async def find_facts(
         "k": k,
         "hybrid": "true",
     }
-    return await _get("/api/find_facts", params=params, user_id=user_id)
+    data = await _get("/api/find_facts", params=params, user_id=user_id)
+    for fact in data.get("facts", []):
+        _attach_gmail_url(fact)
+    return data
 
 
 # ── query_emails ───────────────────────────────────────────────────
@@ -320,6 +333,7 @@ async def query_emails(
     data = await _get("/api/query", params=params, user_id=user_id)
     for row in data.get("results", []):
         row.setdefault("cite_ref", row.get("thread_id") or "")
+        _attach_gmail_url(row)
     return data
 
 
@@ -390,8 +404,12 @@ async def get_thread(
             msg["body_format"] = "markdown" if source == "html" else "text"
             _body_page(msg, "body_text", body, body_offset, body_limit)
         messages.append(msg)
-    return {**data, "cite_ref": cite_ref, "thread_message_count": len(originals),
-            "returned_message_count": len(messages), "messages": messages}
+    result = {**data, "cite_ref": cite_ref, "thread_message_count": len(originals),
+              "returned_message_count": len(messages), "messages": messages}
+    _attach_gmail_url(result)
+    if "gmail_url" not in result and cite_ref:
+        result["gmail_url"] = gmail_thread_url(cite_ref)
+    return result
 
 
 # Cap on how many items one batch tool call can request. Started at

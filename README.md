@@ -162,10 +162,10 @@ Beyond the web app, Gmail Search exposes its retrieval engine as a [Model Contex
 
 | Tool | What it does |
 |------|--------------|
-| `search_emails_batch` | Relevance search (semantic + BM25 blend). `detail` = `refs` (one line per thread — for fan-out inventory sweeps) / `snippet` (default, compact) / `summary` / `full` (whole email per match); `max_matches` caps matches returned per thread (default 3, truncation reported). Batches many searches in one call. |
-| `query_emails_batch` | Structured-metadata filters (`from`, `subject`, date range, label, `has_attachment`) — no ranking. |
-| `find_facts` | Enumerate **every** instance of an entity/attribute across the whole mailbox in one call (e.g. "all my account numbers", "every flight I've booked") from pre-mined atomic facts. |
-| `get_thread_batch` | Full message bodies + attachment manifest for many threads at once. Each attachment row carries `fetch_status` (`ok`, `skipped_too_large`, `fetch_failed`) so a listed-but-unstored file is never mistaken for a missing one. |
+| `search_emails_batch` | Relevance search (semantic + BM25 blend). `detail` = `refs` (one line per thread — for fan-out inventory sweeps) / `snippet` (default, compact) / `summary` / `full` (whole email per match); `max_matches` caps matches returned per thread (default 3, truncation reported). Each thread includes `gmail_url` for opening directly in Gmail. Batches many searches in one call. |
+| `query_emails_batch` | Structured-metadata filters (`from`, `subject`, date range, label, `has_attachment`) — no ranking. Each thread includes `gmail_url`. |
+| `find_facts` | Enumerate **every** instance of an entity/attribute across the whole mailbox in one call (e.g. "all my account numbers", "every flight I've booked") from pre-mined atomic facts. Each fact includes `gmail_url`. |
+| `get_thread_batch` | Full message bodies + attachment manifest + `gmail_url` for many threads at once. Each attachment row carries `fetch_status` (`ok`, `skipped_too_large`, `fetch_failed`) so a listed-but-unstored file is never mistaken for a missing one. |
 | `get_attachment_batch` | Attachment `text` / `rendered_pages` / `raw` bytes — fetchable by the model via short-lived signed URLs (`fetch_url_expires_at` / `fetch_url_ttl_sec` say how long). |
 | `publish_artifact_batch` | Publish a generated file (report/CSV/image) and get a link back. |
 

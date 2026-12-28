@@ -577,6 +577,7 @@ class SearchEngine:
                 snippet=(row["chunk_text"] or "")[:200],
                 match_type=row["chunk_type"],
                 attachment_filename=row["att_filename"],
+                thread_id=row["thread_id"],
             )
 
         results = sorted(seen_messages.values(), key=lambda r: r.score, reverse=True)

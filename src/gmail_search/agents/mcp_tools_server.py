@@ -1079,7 +1079,7 @@ SEARCH_BATCH_DESC = (
     "`result` as `{error: ...}`.\n\n"
     "`detail` controls per-match payload — pick the cheapest that "
     "answers the question, since larger levels cost far more tokens:\n"
-    '  - "refs": ONE LINE per thread ({thread_id, subject, date_last, '
+    '  - "refs": ONE LINE per thread ({thread_id, gmail_url, subject, date_last, '
     "from, score}), no matches array — use for fan-out inventory "
     "questions across many queries where you only need to know which "
     "threads exist.\n"
@@ -1094,7 +1094,9 @@ SEARCH_BATCH_DESC = (
     "reported per thread as `matches_truncated`.\n\n"
     "ALWAYS use this for multi-angle investigations — fan out across "
     "phrasings/date-windows in ONE call. Even a single search goes "
-    f"through this tool (pass a one-item list). {SESSION_PARAM_NOTE}"
+    "through this tool (pass a one-item list). Each thread includes "
+    "`gmail_url` — use it when linking emails so the user can open "
+    f"them directly in Gmail. {SESSION_PARAM_NOTE}"
 )
 
 QUERY_BATCH_DESC = (
@@ -1103,7 +1105,9 @@ QUERY_BATCH_DESC = (
     "`{sender, subject_contains, date_from, date_to, label, "
     "has_attachment, order_by, limit}`. Use when you know WHICH "
     "fields to filter on (no relevance ranking). Returns "
-    f"`{{results: [{{input, result}}, ...]}}` aligned with input. {SESSION_PARAM_NOTE}"
+    "`{results: [{input, result}, ...]}` aligned with input. Each "
+    "thread includes `gmail_url` for opening directly in Gmail. "
+    f"{SESSION_PARAM_NOTE}"
 )
 
 THREAD_BATCH_DESC = (
@@ -1120,6 +1124,7 @@ THREAD_BATCH_DESC = (
     "Attachment fetch_status='skipped_too_large' or 'fetch_failed' means the email "
     "carried the attachment but its bytes are unavailable, not that it was missing. "
     "Returns {results: [{thread_id, result}, ...]}; errors are per-thread. "
+    "Each thread result includes `gmail_url` for opening directly in Gmail. "
     f"{SESSION_PARAM_NOTE}"
 )
 
@@ -1184,9 +1189,10 @@ FIND_FACTS_DESC = (
     "recalled via the BM25 half. `query` is the entity/attribute to "
     "enumerate; `exhaustive` (default true) returns the full candidate "
     "set; `k` (default 200) caps the count. Returns "
-    "`{facts: [{fact, message_id, thread_id, cosine, bm25}, ...]}`. Each "
+    "`{facts: [{fact, message_id, thread_id, gmail_url, cosine, bm25}, ...]}`. Each "
     "fact carries a `message_id` back-pointer — use `get_thread_batch` "
-    "with it to cite/verify the source before reporting. If propositions "
+    "with it to cite/verify the source before reporting, and include "
+    "`gmail_url` when linking emails to the user. If propositions "
     f"haven't been backfilled yet, `facts` is `[]`. {SESSION_PARAM_NOTE}"
 )
 

@@ -2044,6 +2044,7 @@ def logs(ctx, lines, follow):
 @common_options
 @click.pass_context
 def search(ctx, query, top_k):
+    from gmail_search.gmail import gmail_thread_url
     from gmail_search.search.engine import SearchEngine
 
     cfg = ctx.obj["config"]
@@ -2062,6 +2063,8 @@ def search(ctx, query, top_k):
         att = f" ({r.attachment_filename})" if r.attachment_filename else ""
         click.echo(f"\n{i}. {r.subject} {badge}{att}")
         click.echo(f"   From: {r.from_addr} | Date: {r.date} | Score: {r.score:.3f}")
+        if url := gmail_thread_url(r.thread_id):
+            click.echo(f"   Gmail: {url}")
         click.echo(f"   {r.snippet}")
 
 
