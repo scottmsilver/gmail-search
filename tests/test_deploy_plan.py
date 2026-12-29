@@ -107,9 +107,13 @@ def test_guest_list_is_read_from_the_root_builder():
 def test_only_reviewed_worker_ssh_tunnel_templates_are_reference_inputs():
     from gmail_search.deploy.plan import classify
     templates=['deploy/public/worker/production/sshd-worker.conf',
-               'deploy/public/worker/production/gmail-worker-gateway-tunnel.service']
+               'deploy/public/worker/production/gmail-worker-gateway-tunnel.service',
+               'deploy/caddy/gms.caddy',
+               'deploy/caddy/install.sh']
     for path in templates:
         batch=classify([path],[])
         assert not batch.kinds and not batch.manual
     unknown='deploy/public/worker/production/unreviewed-worker.service'
     assert classify([unknown],[]).manual==[unknown]
+    unknown_caddy='deploy/caddy/other.caddy'
+    assert classify([unknown_caddy],[]).manual==[unknown_caddy]

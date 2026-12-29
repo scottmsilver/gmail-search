@@ -42,9 +42,12 @@ NOT_SHIPPED = re.compile(r'^(docs/|tests/|scripts/|\.claude/|\.github/|\.githook
                          # must not permanently refuse every future deploy (#70).
                          r'|^deploy/public/migrate_[^/]+\.py$')
 SYNTHETIC_ONLY = {'deploy/public/worker/guest-pi-mail-mcp.ts'}
-# Operator-applied SSH templates: deployment never copies them into a release.
+# Operator-applied host templates / retired host-only configs: deployment never
+# copies them into a release.
 REFERENCE_ONLY = {'deploy/public/worker/production/sshd-worker.conf',
-                  'deploy/public/worker/production/gmail-worker-gateway-tunnel.service'}
+                  'deploy/public/worker/production/gmail-worker-gateway-tunnel.service',
+                  'deploy/caddy/gms.caddy',
+                  'deploy/caddy/install.sh'}
 # The controller runs from the main checkout's venv: a dependency change needs
 # `uv sync` there, which is the owner's step, not the deployer's.
 DEPENDENCIES = {'pyproject.toml', 'uv.lock', 'web/package.json', 'web/package-lock.json', 'web/bun.lock'}
